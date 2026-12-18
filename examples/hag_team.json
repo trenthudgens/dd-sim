@@ -1,0 +1,50 @@
+{
+  "name": "Hellion/BH/PD/Vestal with emergency rules",
+  "heroes": [
+    {
+      "cls": "hellion",
+      "skills": [
+        "wicked_hack",
+        "iron_swan",
+        "if_it_bleeds",
+        "adrenaline_rush"
+      ],
+      "rules": [
+        "adrenaline_rush if my_hp < 0.3 or my_stress > 80"
+      ]
+    },
+    {
+      "cls": "bounty_hunter",
+      "skills": [
+        "collect_bounty",
+        "target_tag",
+        "uppercut",
+        "finish_him"
+      ]
+    },
+    {
+      "cls": "plague_doctor",
+      "skills": [
+        "noxious_blast",
+        "plague_grenade",
+        "blinding_gas",
+        "battlefield_medicine"
+      ],
+      "rules": [
+        "battlefield_medicine @deaths_door if allies_dd > 0"
+      ]
+    },
+    {
+      "cls": "vestal",
+      "skills": [
+        "judgement",
+        "dazzling_light",
+        "divine_grace",
+        "gods_comfort"
+      ],
+      "rules": [
+        "divine_grace @lowest_hp if ally_min_hp < 0.35"
+      ]
+    }
+  ]
+}

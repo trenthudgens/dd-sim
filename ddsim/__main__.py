@@ -51,6 +51,23 @@ def cmd_log(a):
         print(f"  {h['name']:<16} {st:<6} hp {h['hp']:.0f}/{h['max_hp']:.0f}  stress {h['stress']:.0f} {tr}")
 
 
+def cmd_replays(a):
+    team = runner.parse_team(a.team)
+    scen = scenarios.get(a.scenario)
+    res = runner.simulate(team, a.scenario, a.runs, a.seed, a.workers, a.torch, a.max_rounds)
+    s = runner.summarize(res)
+    print(runner.format_summary(team, scen, s))
+    picks = runner.pick_replays(res)
+    pattern = picks.pop("_typical_loss_pattern", None)
+    for label, seed in picks.items():
+        r = runner.run_once(team, scen, seed, log=True, torch=a.torch, max_rounds=a.max_rounds)
+        extra = f"  (most common loss: {pattern})" if label == "typical loss" and pattern else ""
+        print(f"\n\n################ {label.upper()}  seed={seed}  outcome={r['outcome']}  rounds={r['rounds']}{extra}")
+        print("\n".join(r["log"]) if not a.brief else "\n".join(
+            ln for ln in r["log"] if not ln.split("] ", 1)[-1].startswith(("  hit", "  miss", "  CRIT"))))
+    print("\nReplay any run in full with:  python -m ddsim log --team ... --scenario ... --seed <seed>")
+
+
 def cmd_compare(a):
     teams = []
     if os.path.exists(a.teams):
@@ -152,6 +169,13 @@ def main(argv=None):
     p.add_argument("--torch", type=float, default=None)
     p.add_argument("--max-rounds", type=int, default=60)
     p.set_defaults(fn=cmd_log)
+
+    p = sub.add_parser("replays", help="summary plus full logs of a typical win, typical loss and worst run")
+    p.add_argument("--team", required=True)
+    p.add_argument("--scenario", required=True)
+    p.add_argument("--brief", action="store_true", help="hide individual hit/miss lines")
+    _common(p)
+    p.set_defaults(fn=cmd_replays)
 
     p = sub.add_parser("compare", help="compare several teams on one scenario")
     p.add_argument("--teams", required=True, help="file with one team per line, or ';'-separated list")

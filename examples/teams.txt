@@ -1,0 +1,6 @@
+# one team per line, rank 1 first
+crusader,hellion,plague_doctor,vestal
+hellion,bounty_hunter,plague_doctor,vestal
+houndmaster,highwayman,arbalest,vestal
+leper,man_at_arms,occultist,vestal
+examples/hag_team.json

@@ -173,7 +173,8 @@ def run_once(team: Team, scenario: scenarios.Scenario, seed: int, log: bool = Fa
             "name": h.name, "cls": h.cls_id, "alive": h.alive, "hp": h.hp, "max_hp": h.max_hp,
             "stress": h.stress, "affliction": h.affliction, "virtue": h.virtue,
             "deaths_door": h.times_dd, "heart_attacks": h.heart_attacks, "dmg": h.dmg_dealt,
-            "kills": h.kills,
+            "kills": h.kills, "peak_stress": h.peak_stress, "captured": h.times_captured,
+            "death": h.death,
         } for h in heroes],
         "log": lines,
     }
@@ -252,6 +253,9 @@ def summarize(results: list[dict]) -> dict:
     oc = Counter(r["outcome"] for r in results)
     per = defaultdict(lambda: defaultdict(float))
     order = []
+    causes = Counter()
+    cause_kind = Counter()
+    first_deaths = []
     for r in results:
         for h in r["heroes"]:
             key = h["name"]
@@ -267,7 +271,17 @@ def summarize(results: list[dict]) -> dict:
             p["heart_attacks"] += h["heart_attacks"] > 0
             p["dmg"] += h["dmg"]
             p["kills"] += h["kills"]
+            p["peak"] += h.get("peak_stress", 0.0)
+            p["captured"] += h.get("captured", 0) > 0
+            d = h.get("death")
+            if d:
+                causes[(d["cause"], _short(d["killer"]), d["skill"])] += 1
+                cause_kind[d["cause"].split(":")[0]] += 1
     deaths = [sum(not h["alive"] for h in r["heroes"]) for r in results]
+    for r in results:
+        rd = [h["death"]["round"] for h in r["heroes"] if h.get("death")]
+        if rd:
+            first_deaths.append(min(rd))
     fights = Counter(r["fights_won"] for r in results)
     rounds = [r["rounds"] for r in results]
     return {
@@ -287,7 +301,12 @@ def summarize(results: list[dict]) -> dict:
             "affliction_rate": per[k]["afflicted"] / n, "virtue_rate": per[k]["virtuous"] / n,
             "deaths_door_rate": per[k]["dd"] / n, "heart_attack_rate": per[k]["heart_attacks"] / n,
             "avg_dmg": per[k]["dmg"] / n, "avg_kills": per[k]["kills"] / n,
+            "avg_peak_stress": per[k]["peak"] / n, "capture_rate": per[k]["captured"] / n,
         } for k in order],
+        "death_causes": [{"cause": c, "killer": k, "skill": sk, "count": v}
+                         for (c, k, sk), v in causes.most_common()],
+        "death_kinds": dict(cause_kind.most_common()),
+        "avg_first_death_round": statistics.mean(first_deaths) if first_deaths else None,
     }
 
 
@@ -320,9 +339,53 @@ def format_summary(team: Team, scen: scenarios.Scenario, s: dict) -> str:
     if scen.is_gauntlet:
         L.append("Fights won    " + ", ".join(f"{k}:{v}" for k, v in s["fights_won_hist"].items()))
     L.append("")
-    L.append(f"{'Hero':<18}{'Death':>7}{'DD':>7}{'Afflict':>9}{'Virtue':>8}{'HeartAtk':>9}{'EndStress':>10}{'Dmg':>8}{'Kills':>7}")
+    show_cap = any(h["capture_rate"] for h in s["heroes"])
+    hdr = (f"{'Hero':<18}{'Death':>7}{'DD':>7}{'Afflict':>9}{'Virtue':>8}{'HeartAtk':>9}"
+           f"{'PeakStr':>8}{'EndStr':>7}{'Dmg':>7}{'Kills':>6}" + (f"{'Captured':>9}" if show_cap else ""))
+    L.append(hdr)
     for h in s["heroes"]:
         L.append(f"{h['name']:<18}{h['death_rate']*100:6.1f}%{h['deaths_door_rate']*100:6.1f}%"
                  f"{h['affliction_rate']*100:8.1f}%{h['virtue_rate']*100:7.1f}%{h['heart_attack_rate']*100:8.1f}%"
-                 f"{h['avg_end_stress']:10.1f}{h['avg_dmg']:8.1f}{h['avg_kills']:7.2f}")
+                 f"{h['avg_peak_stress']:8.0f}{h['avg_end_stress']:7.0f}{h['avg_dmg']:7.0f}{h['avg_kills']:6.2f}"
+                 + (f"{h['capture_rate']*100:8.1f}%" if show_cap else ""))
+    total = sum(c["count"] for c in s["death_causes"])
+    if total:
+        L.append("")
+        kinds = ", ".join(f"{k} {v/total*100:.0f}%" for k, v in s["death_kinds"].items())
+        fdr = s["avg_first_death_round"]
+        L.append(f"How heroes died ({total} deaths; {kinds}; first death avg round {fdr:.1f}):")
+        for c in s["death_causes"][:8]:
+            L.append(f"  {c['count']/total*100:5.1f}%  {c['cause']:<16} {c['killer']:<20} {c['skill']}")
     return "\n".join(L)
+
+
+def _short(cls_id: str) -> str:
+    if len(cls_id) > 2 and cls_id[-2] == "_" and cls_id[-1] in "ABCD":
+        return cls_id[:-2]
+    return cls_id
+
+
+def pick_replays(results: list[dict]) -> dict:
+    """Seeds for a typical win, a typical loss (most common way of losing) and the worst run."""
+    out = {}
+    wins = [r for r in results if r["outcome"] == "win"]
+    if wins:
+        med = statistics.median(r["rounds"] for r in wins)
+        out["typical win"] = min(wins, key=lambda r: abs(r["rounds"] - med))["seed"]
+    losses = [r for r in results if r["outcome"] != "win"]
+    if losses:
+        def first_killer(r):
+            ds = [h["death"] for h in r["heroes"] if h.get("death")]
+            if not ds:
+                return r["outcome"]
+            d = min(ds, key=lambda x: x["round"])
+            return (d["cause"].split(":")[0], _short(d["killer"]), d["skill"])
+        common = Counter(first_killer(r) for r in losses).most_common(1)[0][0]
+        pool = [r for r in losses if first_killer(r) == common]
+        med = statistics.median(r["rounds"] for r in pool)
+        out["typical loss"] = min(pool, key=lambda r: abs(r["rounds"] - med))["seed"]
+        out["_typical_loss_pattern"] = common
+    worst = max(results, key=lambda r: (sum(not h["alive"] for h in r["heroes"]),
+                                        sum(h["stress"] for h in r["heroes"])))
+    out["worst run"] = worst["seed"]
+    return out

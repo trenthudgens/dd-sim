@@ -114,6 +114,9 @@ class Combatant:
         self.kills = 0
         self.times_dd = 0
         self.heart_attacks = 0
+        self.peak_stress = 0.0
+        self.times_captured = 0
+        self.death = None              # dict(round, cause, killer, skill) when a hero dies
 
     # ---------------------------------------------------------------- props
     @property

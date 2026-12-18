@@ -155,6 +155,16 @@ class HeroAI:
         self._threat_cache[m.uid] = v
         return v
 
+    def effect_chance_m(self, battle, actor, target, m, skill) -> float:
+        ch = m.chance
+        if m.kind:
+            from .battle import CHANCE_BUFF
+            ck = CHANCE_BUFF.get(m.kind)
+            if ck:
+                ch += actor.sum_buffs(ck, "", Ctx(battle, target, skill))
+            ch -= battle.resist(target, m.kind, Ctx(battle, actor, skill))
+        return max(0.0, min(1.0, ch))
+
     def effect_chance(self, battle, actor, target, e, skill, crit=False) -> float:
         ch = _f(e, "chance", 1.0)
         kind = battle._resist_kind(e)
@@ -245,30 +255,27 @@ class HeroAI:
                     v += w["kill"] * p * pk * thr
                 if c > 0:  # crits relieve party stress
                     v += p * c * 3.0 * self.stress_danger(hero.stress) * 2
-            for name in battle.skill_effects(hero, sk):
-                e = battle.gd.effects.get(name)
-                if not e or battle._is_attack_modifier(e):
+            for m in battle.skill_metas(hero, sk):
+                if m.is_mod or not m.condition(t):
                     continue
-                if not battle._effect_condition(e, t):
-                    continue
-                tt = str(first(e, "target", "target"))
+                e = m.e
+                tt = m.target
                 if tt == "target" and not t.is_corpse:
-                    ech = self.effect_chance(battle, hero, t, e, sk) * p
-                    if "stun" in e and not t.stunned:
+                    ech = self.effect_chance_m(battle, hero, t, m, sk) * p
+                    if m.has_stun and not t.stunned:
                         v += w["stun"] * ech * thr / turns
-                    if "dotBleed" in e or "dotPoison" in e:
-                        tot = (_f(e, "dotBleed") + _f(e, "dotPoison")) * _f(e, "duration", 3)
-                        v += w["dot"] * ech * min(tot, hp) / max(1.0, hp) * thr * max(1.0, hp / self.DPS_EST)
-                    if "tag" in e and t.marked <= 0:
+                    if m.dot_total:
+                        v += w["dot"] * ech * min(m.dot_total, hp) / max(1.0, hp) * thr * max(1.0, hp / self.DPS_EST)
+                    if m.has_tag and t.marked <= 0:
                         v += w["mark"] * ech * (1 + self._mark_synergy(battle, hero))
-                    if any(k in e for k in ("combat_stat_buff", "buff_ids", "debuffenemy")):
+                    if m.has_debuff:
                         v += w["buff"] * ech * 0.15 * thr
-                    if "push" in e or "pull" in e:
+                    if m.has_move:
                         v += ech * 0.5
-                    if "unstealth" in e and t.stealth:
+                    if m.has_unstealth and t.stealth:
                         v += ech * 3.0
                 elif tt in ("performer", "performer_group_other") and t is targets[0]:
-                    v += self._self_effect_value(battle, hero, e) * (p if first(e, "on_miss", False) is False else 1)
+                    v += self._self_effect_value(battle, hero, e) * (p if not m.on_miss else 1)
             total += v
         return total
 
@@ -417,8 +424,9 @@ def _select(battle, hero, cands, sel, ai):
     if sel in ("most_stressed", "highest_stress"):
         return max(cands, key=lambda c: c.stress)
     if sel == "boss":
-        b = [c for c in cands if c.is_boss]
-        return b[0] if b else None
+        # skip invulnerable boss-tagged objects (e.g. the Hag's empty cauldron)
+        b = [c for c in cands if c.is_boss and not c.is_corpse and c.base["prot"] < 1.0]
+        return max(b, key=lambda c: ai.threat(battle, c)) if b else None
     if sel == "marked":
         b = [c for c in cands if c.marked > 0]
         return b[0] if b else None

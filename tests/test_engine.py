@@ -1,0 +1,170 @@
+"""Engine tests. Run with:  python -m unittest discover -s tests
+
+Most tests need the game installed (they read real game data); they are skipped otherwise.
+"""
+import os
+import random
+import unittest
+
+from ddsim import gamedata, runner, scenarios
+from ddsim.battle import Battle
+from ddsim.combatant import HeroSpec, build_hero
+from ddsim.gamedata import parse_target
+from ddsim.hero_ai import DEFAULT_LOADOUTS, HeroAI, _compile_rule
+from ddsim.parser import parse_line
+
+HAVE_GAME = os.path.isdir(gamedata.game_dir())
+
+
+class ParserTests(unittest.TestCase):
+    def test_values(self):
+        key, a = parse_line('skill: .id "smite" .atk 85% .dmg 6 12 .ok true .name "A B"')
+        self.assertEqual(key, "skill")
+        self.assertEqual(a["id"], ["smite"])
+        self.assertAlmostEqual(a["atk"][0], 0.85)
+        self.assertEqual(a["dmg"], [6, 12])
+        self.assertIs(a["ok"][0], True)
+        self.assertEqual(a["name"], ["A B"])
+
+    def test_glued_attribute(self):
+        _, a = parse_line('effect: .damage_high_multiply -33%.on_hit true')
+        self.assertAlmostEqual(a["damage_high_multiply"][0], -0.33)
+        self.assertIs(a["on_hit"][0], True)
+
+    def test_targets(self):
+        t = parse_target("~1234")
+        self.assertTrue(t.aoe)
+        self.assertEqual(t.side, "enemy")
+        t = parse_target("@23")
+        self.assertEqual(t.side, "ally")
+        self.assertEqual(t.ranks, frozenset({2, 3}))
+        self.assertEqual(parse_target("").side, "self")
+        self.assertEqual(parse_target(12).ranks, frozenset({1, 2}))
+
+
+@unittest.skipUnless(HAVE_GAME, "Darkest Dungeon not installed")
+class EngineTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.gd = gamedata.load()
+
+    def make(self, heroes=("crusader", "hellion", "plague_doctor", "vestal"), monsters=("necromancer_C",), seed=1):
+        hs = [build_hero(self.gd, HeroSpec(h), DEFAULT_LOADOUTS[h]) for h in heroes]
+        return Battle(self.gd, hs, list(monsters), random.Random(seed), HeroAI())
+
+    def test_hero_stats_from_data(self):
+        b = self.make()
+        cru = b.sides[0][0]
+        self.assertEqual(cru.max_hp, 61)            # crusader armour tier 4
+        self.assertEqual(cru.dmg, (10.0, 19.0))     # crusader weapon tier 4
+        self.assertAlmostEqual(cru.resist["stun"], 0.40 + 0.6)  # base + 6 resolve levels
+
+    def test_hit_chance_cap(self):
+        b = self.make()
+        cru, nec = b.sides[0][0], b.sides[1][0]
+        smite = next(s for s in cru.skills if s.id == "smite")
+        self.assertLessEqual(b.hit_chance(cru, nec, smite), 0.95)
+
+    def test_invulnerable_prot(self):
+        b = self.make(monsters=("cauldron_empty_C", "hag_C"))
+        cru, cauldron = b.sides[0][0], b.sides[1][0]
+        smite = next(s for s in cru.skills if s.id == "smite")
+        self.assertEqual(b.final_damage(50, cru, cauldron, smite), 0)
+
+    def test_deaths_door_and_deathblow(self):
+        b = self.make()
+        h = b.sides[0][1]
+        b.apply_damage(None, h, 999)
+        self.assertTrue(h.alive)
+        self.assertTrue(h.deaths_door)
+        self.assertEqual(h.hp, 0)
+        h.resist["death_blow"] = 0.0     # guarantee the next hit kills
+        b.apply_damage(None, h, 1)
+        self.assertFalse(h.alive)
+        self.assertNotIn(h, b.sides[0])
+
+    def test_heal_removes_deaths_door(self):
+        b = self.make()
+        h = b.sides[0][1]
+        b.apply_damage(None, h, 999)
+        b.heal(h, 5, None)
+        self.assertFalse(h.deaths_door)
+        self.assertTrue(any(x.source == "mortality" for x in h.buffs))
+
+    def test_stun_skips_turn(self):
+        b = self.make()
+        nec = b.sides[1][0]
+        nec.stunned = True
+        before = len(b.sides[1])
+        b.take_turn(nec, 0)
+        self.assertFalse(nec.stunned)
+        self.assertEqual(len(b.sides[1]), before)  # didn't act (no summon)
+        self.assertTrue(any(x.source == "stun_recovery" for x in nec.buffs))
+
+    def test_bleed_ticks(self):
+        b = self.make()
+        nec = b.sides[1][0]
+        nec.dots.append(["bleed", 5.0, 2, None])
+        hp = nec.hp
+        b._tick_dots(nec)
+        self.assertEqual(nec.hp, hp - 5)
+        self.assertEqual(nec.dots[0][2], 1)
+
+    def test_stress_resolve_check(self):
+        b = self.make()
+        h = b.sides[0][0]
+        b.stress_damage(h, 100, None)
+        self.assertTrue(h.affliction or h.virtue)
+
+    def test_shared_health_pool(self):
+        b = self.make(monsters=("formless_melee_C", "formless_guard_C", "formless_weak_C", "formless_ranged_C"))
+        mons = b.sides[1]
+        pool = mons[0].shared_pool
+        self.assertIs(pool, mons[3].shared_pool)
+        self.assertEqual(pool["max"], 51 * 4)
+        b.apply_damage(None, mons[2], 10)
+        self.assertEqual(pool["hp"], 51 * 4 - 10)
+
+    def test_summons_in_front(self):
+        b = self.make()
+        nec = b.sides[1][0]
+        e = self.gd.effects["NecroSummon 3"]
+        b.summon(nec, e)
+        self.assertIsNot(b.sides[1][0], nec)
+
+    def test_deterministic(self):
+        team = runner.parse_team("crusader,hellion,plague_doctor,vestal")
+        a = runner.run_once(team, scenarios.get("prophet"), 42)
+        b = runner.run_once(team, scenarios.get("prophet"), 42)
+        self.assertEqual(a["outcome"], b["outcome"])
+        self.assertEqual(a["rounds"], b["rounds"])
+        self.assertEqual([h["hp"] for h in a["heroes"]], [h["hp"] for h in b["heroes"]])
+
+    def test_rule_language(self):
+        rule = _compile_rule("divine_grace @lowest_hp if ally_min_hp < 0.5")
+        b = self.make()
+        vestal = b.sides[0][3]
+        b.sides[0][3 - 1].hp = 5  # plague doctor low
+        b.sides[0].insert(2, b.sides[0].pop(3))  # vestal to rank 3 so divine_grace is usable
+        res = rule(b, vestal, HeroAI())
+        self.assertIsNotNone(res)
+        self.assertEqual(res[0].id, "divine_grace")
+        self.assertEqual(res[1].hp, 5)
+
+    def test_team_parsing(self):
+        t = runner.parse_team("cru,hel{level=5,weapon=3},pd[noxious_blast,plague_grenade,blinding_gas,incision],ves")
+        self.assertEqual([h.cls for h in t.heroes], ["crusader", "hellion", "plague_doctor", "vestal"])
+        self.assertEqual(t.heroes[1].level, 5)
+        self.assertEqual(t.heroes[1].weapon, 3)
+        self.assertEqual(t.heroes[2].skills[3], "incision")
+
+    def test_all_scenarios_run(self):
+        team = runner.parse_team("crusader,hellion,plague_doctor,vestal")
+        for key, _ in scenarios.all_keys():
+            for seed in range(3):
+                r = runner.run_once(team, scenarios.get(key), seed)
+                self.assertIn(r["outcome"], ("win", "loss", "timeout", "escaped"), key)
+
+
+if __name__ == "__main__":
+    unittest.main()

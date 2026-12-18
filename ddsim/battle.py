@@ -40,8 +40,56 @@ def _f(e, k, d=0.0):
         return d
 
 
+_GLOBAL_META: dict = {}
+_GLOBAL_SKILL_META: dict = {}
+
+
 class BattleOver(Exception):
     pass
+
+
+class EffMeta:
+    """Pre-digested view of an effect's raw attributes (hot-path lookups)."""
+    __slots__ = ("e", "name", "target", "on_hit", "on_miss", "chance", "apply_once", "is_mod",
+                 "kind", "monster_type", "key_status", "on_death", "crit_noroll", "virtue_block",
+                 "dlo", "dhi", "acc", "crit", "has_stun", "dot_total", "has_tag", "has_debuff",
+                 "has_move", "has_unstealth")
+
+    def __init__(self, e: dict):
+        self.e = e
+        self.name = str(first(e, "name"))
+        self.target = str(first(e, "target", "target"))
+        self.on_hit = bool(first(e, "on_hit", True))
+        self.on_miss = bool(first(e, "on_miss", False))
+        self.chance = _f(e, "chance", 1.0)
+        self.apply_once = bool(first(e, "apply_once", False))
+        self.is_mod = (self.target == "performer" and "combat_stat_buff" in e
+                       and ("monsterType" in e or "keyStatus" in e) and "duration" not in e)
+        self.kind = Battle._resist_kind(e)
+        mt = first(e, "monsterType")
+        ks = first(e, "keyStatus")
+        self.monster_type = str(mt) if mt is not None else None
+        self.key_status = str(ks) if ks is not None else None
+        self.on_death = bool(first(e, "can_apply_on_death", False))
+        self.crit_noroll = bool(first(e, "crit_doesnt_apply_to_roll", False))
+        self.virtue_block = bool(first(e, "virtue_blockable_chance"))
+        self.dlo = _f(e, "damage_low_multiply")
+        self.dhi = _f(e, "damage_high_multiply")
+        self.acc = _f(e, "attack_rating_add")
+        self.crit = _f(e, "crit_chance_add")
+        self.has_stun = "stun" in e
+        self.dot_total = (_f(e, "dotBleed") + _f(e, "dotPoison")) * _f(e, "duration", 3)
+        self.has_tag = "tag" in e
+        self.has_debuff = any(k in e for k in ("combat_stat_buff", "buff_ids", "debuffenemy"))
+        self.has_move = "push" in e or "pull" in e
+        self.has_unstealth = "unstealth" in e
+
+    def condition(self, target) -> bool:
+        if self.monster_type is not None and (target is None or self.monster_type not in target.enemy_types):
+            return False
+        if self.key_status is not None and (target is None or not target.has_status(self.key_status)):
+            return False
+        return True
 
 
 class Battle:
@@ -69,6 +117,11 @@ class Battle:
         self._apply_once_keys: set = set()
         self.summoned = 0
         self.escaped = False
+        self._meta_cache = _GLOBAL_META.setdefault(id(gd), {})
+        self._skill_meta_cache = _GLOBAL_SKILL_META.setdefault(id(gd), {})
+        self.current_skill = None
+        self._dot_src = None
+        self._stress_src = None
         self._setup_monsters(self.sides[1])
         self._darkness = self._darkness_row()
 
@@ -169,29 +222,37 @@ class Battle:
             p += target.sum_buffs("crit_received_chance", "", Ctx(self, actor, skill))
         return max(0.0, p)
 
+    def meta(self, name: str):
+        m = self._meta_cache.get(name, False)
+        if m is False:
+            e = self.gd.effects.get(name)
+            m = EffMeta(e) if e is not None else None
+            self._meta_cache[name] = m
+        return m
+
+    def skill_metas(self, actor, skill) -> list:
+        key = (skill.id, skill.level, actor.mode, id(skill))
+        lst = self._skill_meta_cache.get(key)
+        if lst is None:
+            lst = [m for m in (self.meta(n) for n in self.skill_effects(actor, skill)) if m is not None]
+            self._skill_meta_cache[key] = lst
+        return lst
+
     def attack_mods(self, actor, target, skill) -> tuple[float, float]:
         """Conditional performer effects like 'Unholy Killer' or 'Damage Marked Target'."""
         lo = hi = 0.0
-        for name in self.skill_effects(actor, skill):
-            e = self.gd.effects.get(name)
-            if not e or not self._is_attack_modifier(e):
-                continue
-            if not self._effect_condition(e, target):
-                continue
-            lo += _f(e, "damage_low_multiply")
-            hi += _f(e, "damage_high_multiply")
+        for m in self.skill_metas(actor, skill):
+            if m.is_mod and m.condition(target):
+                lo += m.dlo
+                hi += m.dhi
         return lo, hi
 
     def attack_crit_acc_mods(self, actor, target, skill) -> tuple[float, float]:
         acc = crit = 0.0
-        for name in self.skill_effects(actor, skill):
-            e = self.gd.effects.get(name)
-            if not e or not self._is_attack_modifier(e):
-                continue
-            if not self._effect_condition(e, target):
-                continue
-            acc += _f(e, "attack_rating_add")
-            crit += _f(e, "crit_chance_add")
+        for m in self.skill_metas(actor, skill):
+            if m.is_mod and m.condition(target):
+                acc += m.acc
+                crit += m.crit
         return acc, crit
 
     def damage_range(self, actor, target, skill, extra=(0.0, 0.0)) -> tuple[float, float]:
@@ -477,13 +538,17 @@ class Battle:
             return
         dmg = stress = 0.0
         kinds = set()
+        srcs = []
         for d in c.dots:
             if d[0] == "stress":
                 stress += d[1]
             else:
                 dmg += d[1]
                 kinds.add(d[0])
+                if len(d) > 3 and d[3]:
+                    srcs.append(d[3])
             d[2] -= 1
+        self._dot_src = srcs[-1] if srcs else None
         c.dots = [d for d in c.dots if d[2] > 0]
         if dmg > 0:
             self.log(f"{c.name} takes {dmg:.0f} DoT")
@@ -555,6 +620,7 @@ class Battle:
                 break
         aid = pick["id"]
         data = pick.get("data", {})
+        self.current_actor, self.current_skill = c, None
         if aid == "nothing":
             return False
         self.log(f"{c.name} acts out: {aid}")
@@ -671,6 +737,8 @@ class Battle:
         return False
 
     def perform(self, actor: Combatant, skill: SkillDef, target: Combatant | None):
+        self.current_actor = actor
+        self.current_skill = skill
         actor.skill_uses[skill.id] = actor.skill_uses.get(skill.id, 0) + 1
         actor.turn_skill_uses[skill.id] = actor.turn_skill_uses.get(skill.id, 0) + 1
         actor.last_skill = skill.id
@@ -853,6 +921,13 @@ class Battle:
         amount *= max(float(self.rules.get("stress_dmg_buff_min", 0.2)), mult)
         before = h.stress
         h.stress = min(200.0, h.stress + amount)
+        h.peak_stress = max(h.peak_stress, h.stress)
+        if source is not None:
+            self._stress_src = self._src(source, self.current_skill if source is self.current_actor else None)
+        elif self.current_actor is not None and self.current_actor.side != h.side:
+            self._stress_src = self._src(self.current_actor, self.current_skill)
+        elif self.current_actor is not None and self.current_actor.is_hero:
+            self._stress_src = (self.current_actor.cls_id, "affliction act-out")
         if before < 100 <= h.stress and h.affliction is None and h.virtue is None:
             self._resolve_check(h)
         if h.stress >= 200:
@@ -903,6 +978,8 @@ class Battle:
         h.heart_attacks += 1
         self.log(f"{h.name} suffers a HEART ATTACK")
         if h.deaths_door:
+            src = self._stress_src
+            self._record_death(h, "heart_attack", src[0] if src else "?", src[1] if src else "?")
             self.kill(h, None)
             return
         h.stress = HEART_ATTACK_STRESS
@@ -949,6 +1026,14 @@ class Battle:
             if tgt.deaths_door:
                 if self.rng.random() >= self.resist(tgt, "death_blow"):
                     self.log(f"  {tgt.name} receives a DEATHBLOW")
+                    if actor is not None and dot is None:
+                        sk = self.current_skill.id if self.current_skill is not None else "?"
+                        self._record_death(tgt, "deathblow", actor.cls_id, sk)
+                    elif dot and "captor" in dot:
+                        self._record_death(tgt, "captor", actor.cls_id if actor else "?", "captor")
+                    else:
+                        src = self._dot_src or ("?", "?")
+                        self._record_death(tgt, "dot:" + "+".join(sorted(dot or ["?"])), src[0], src[1])
                     self.kill(tgt, actor)
                 return
             tgt.hp -= amount
@@ -1033,9 +1118,21 @@ class Battle:
             if self.rng.random() < float(self.rules.get("killing_blow_relief_chance", 0.5)):
                 self.stress_heal(actor, float(self.rules.get("killing_blow_stress_relief", 3)), None)
 
+    @staticmethod
+    def _src(actor, skill):
+        if actor is None:
+            return None
+        return (actor.cls_id, skill.id if skill is not None else "?")
+
+    def _record_death(self, h, cause, killer, skill):
+        if h.is_hero and h.death is None:
+            h.death = {"round": self.round, "cause": cause, "killer": killer, "skill": skill}
+
     def kill(self, c: Combatant, actor, corpse=False):
         if not c.alive:
             return
+        if c.is_hero and c.death is None:
+            self._record_death(c, "other", actor.cls_id if actor else "?", "?")
         c.alive = False
         c.hp = 0
         self.log(f"  {c.name} DIES")
@@ -1119,6 +1216,7 @@ class Battle:
             self.transform(captor, full, carry_hp=False)
         captor.prisoner = hero
         hero.captured_by = captor
+        hero.times_captured += 1
         if first(eff, "capture_remove_from_party", False):
             self.sides[0].remove(hero)
             hero._removed = True
@@ -1267,23 +1365,21 @@ class Battle:
 
     def apply_effect(self, name: str, actor: Combatant, target: Combatant, hit: bool, crit: bool,
                      skill: SkillDef | None, force: bool = False):
-        e = self.gd.effects.get(name)
-        if e is None:
+        m = self.meta(name)
+        if m is None:
             return
-        if hit and not first(e, "on_hit", True):
+        if hit and not m.on_hit:
             return
-        if not hit and not first(e, "on_miss", False):
+        if not hit and not m.on_miss:
             return
-        if self._is_attack_modifier(e):
+        if m.is_mod or not m.condition(target):
             return
-        if not self._effect_condition(e, target):
-            return
-        if first(e, "apply_once", False):
-            key = name
-            if key in self._apply_once_keys:
+        e = m.e
+        if m.apply_once:
+            if name in self._apply_once_keys:
                 return
-            self._apply_once_keys.add(key)
-        tt = str(first(e, "target", "target"))
+            self._apply_once_keys.add(name)
+        tt = m.target
         if tt == "performer":
             recips = [actor]
         elif tt == "performer_group_other":
@@ -1298,25 +1394,24 @@ class Battle:
         for r in recips:
             if r is None:
                 continue
-            if not r.alive and not first(e, "can_apply_on_death", False):
+            if not r.alive and not m.on_death:
                 continue
             if r.is_corpse and tt == "target":
                 continue
-            chance = _f(e, "chance", 1.0)
+            chance = m.chance
             hostile = actor is not None and r.side != actor.side
             if hostile and not force:
-                kind = self._resist_kind(e)
-                if crit and not first(e, "crit_doesnt_apply_to_roll", False):
+                kind = m.kind
+                if crit and not m.crit_noroll:
                     chance -= float(self.rules.get("effect_crit_roll_mod", -0.2))
                 if kind is not None:
                     ck = CHANCE_BUFF.get(kind)
                     if ck:
                         chance += actor.sum_buffs(ck, "", Ctx(self, r, skill))
                     chance -= self.resist(r, kind, Ctx(self, actor, skill))
-            elif not force and chance < 1.0 and r.is_hero and r is not actor and \
-                    first(e, "virtue_blockable_chance") and r.virtue:
+            elif not force and chance < 1.0 and r.is_hero and r is not actor and m.virtue_block and r.virtue:
                 continue
-            if not force and self.rng.random() >= chance:
+            if not force and chance < 1.0 and self.rng.random() >= chance:
                 continue
             self._apply_keys(e, actor, r, hostile, skill)
 
@@ -1344,11 +1439,11 @@ class Battle:
         if "unstun" in e:
             r.stunned = False
         if "dotBleed" in e:
-            r.dots.append(["bleed", _f(e, "dotBleed"), int(first(e, "duration", 3))])
+            r.dots.append(["bleed", _f(e, "dotBleed"), int(first(e, "duration", 3)), self._src(actor, skill)])
         if "dotPoison" in e:
-            r.dots.append(["poison", _f(e, "dotPoison"), int(first(e, "duration", 3))])
+            r.dots.append(["poison", _f(e, "dotPoison"), int(first(e, "duration", 3)), self._src(actor, skill)])
         if "dotStress" in e and r.is_hero:
-            r.dots.append(["stress", _f(e, "dotStress"), int(first(e, "duration", 3))])
+            r.dots.append(["stress", _f(e, "dotStress"), int(first(e, "duration", 3)), self._src(actor, skill)])
         if "stress" in e:
             v = _f(e, "stress")
             if v > 0:
@@ -1430,6 +1525,8 @@ class Battle:
                 if r is actor and skill is not None and "escape" in skill.id:
                     self.escaped = True
                     self.log(f"  {r.name} ESCAPES")
+                if r.is_hero:
+                    self._record_death(r, "instakill", actor.cls_id if actor else "?", skill.id if skill else "?")
                 self.kill(r, None)
         if "capture" in e:
             self.capture(actor, r, e)
