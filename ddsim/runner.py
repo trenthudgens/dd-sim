@@ -26,7 +26,8 @@ class Team:
     name: str = ""
 
     def label(self) -> str:
-        return self.name or " / ".join(h.name or h.cls for h in self.heroes)
+        return self.name or " / ".join(
+            (h.name or h.cls) + (f"[{','.join(h.skills)}]" if h.skills else "") for h in self.heroes)
 
 
 def parse_team(text: str) -> Team:
