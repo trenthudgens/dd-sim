@@ -131,7 +131,26 @@ class HeroAI:
                 vals.append(d)
             v = (sum(vals) / len(vals) if vals else 1.0) * max(1, m.turns_per_round)
             if m.prisoner is not None:
-                v += 25.0     # freeing a captured hero is urgent
+                # Freeing only matters as the prisoner gets hurt or stressed; captors
+                # usually re-grab next round, so killing the grabber is often better.
+                p = m.prisoner
+                v += 30.0 * (1 - p.hp_ratio) + 0.15 * p.stress
+            if m.is_boss:
+                v += 8.0
+            # Killing it damages a boss (e.g. DD4's flawed reflections hurt the Ancestor)
+            dd = m.mclass.get("death_damage") if m.mclass else None
+            if dd:
+                cls = str(first(dd, "target_base_class_id", ""))
+                if any(x.alive and x.base_class == cls for x in battle.sides[1]):
+                    v += 15.0
+            # Monsters whose presence buffs/heals an ally (e.g. an anchored hero
+            # buffing the Drowned Captain) are worth removing.
+            for other in battle.sides[1]:
+                if other is m or not other.alive or other.mclass is None:
+                    continue
+                for comp in other.mclass.get_all("companion"):
+                    if str(first(comp, "monster_class", "")) == m.base_class and comp.get("buffs"):
+                        v += 12.0
             v = max(1.0, v)
         self._threat_cache[m.uid] = v
         return v
@@ -148,6 +167,34 @@ class HeroAI:
         return max(0.0, min(1.0, ch))
 
     # ------------------------------------------------------------------ scoring
+    # Units: "party HP-equivalents". Damage to an enemy is worth the threat it
+    # removes (its per-round danger x the fraction of its life we take away x the
+    # rounds it would otherwise keep acting). Healing is worth the HP restored,
+    # discounted heavily when the target isn't in danger.
+    DPS_EST = 22.0   # rough party damage per round, used to convert damage to threat removed
+
+    @staticmethod
+    def hp_danger(ratio: float) -> float:
+        if ratio > 0.75:
+            return 0.1
+        if ratio > 0.5:
+            return 0.35
+        if ratio > 0.3:
+            return 0.8
+        return 1.4
+
+    @staticmethod
+    def stress_danger(stress: float) -> float:
+        if stress < 30:
+            return 0.05
+        if stress < 60:
+            return 0.25
+        if stress < 90:
+            return 0.6
+        if stress < 150:
+            return 1.0
+        return 1.6
+
     def score(self, battle, hero, sk, target) -> float:
         if sk.target.side == "enemy":
             return self._score_attack(battle, hero, sk, target)
@@ -172,15 +219,21 @@ class HeroAI:
             p = min(0.95, p + acc_m)
             v = 0.0
             hp = t.cur_hp
+            turns = max(1, t.turns_per_round)
             if sk.deals_damage:
                 lo, hi = battle.damage_range(hero, t, sk)
                 prot = 0.0 if sk.ignore_protection else battle.stat_prot(t, Ctx(battle, hero, sk))
                 lo, hi = lo * (1 - prot), hi * (1 - prot)
                 c = min(1.0, battle.crit_chance(hero, t, sk) + crit_m)
                 avg = (1 - c) * (lo + hi) / 2 + c * hi * 1.5
-                v += w["damage"] * p * min(avg, hp) * (0.25 if t.is_corpse else 1.0) * (0.6 + 0.4 * thr / 10)
-                # kill probability
-                if hi > 0:
+                eff = p * min(avg, hp)
+                if t.is_corpse:
+                    v += w["damage"] * eff * 0.05
+                else:
+                    # threat removed: (eff/hp) of the target's life * threat/round * rounds it has left
+                    rounds_left = max(1.0, hp / self.DPS_EST)
+                    v += w["damage"] * (eff / max(1.0, hp)) * thr * rounds_left
+                if hi > 0 and t.shared_pool is None and not t.is_corpse:
                     if lo >= hp:
                         pk = 1.0
                     elif hi >= hp:
@@ -189,8 +242,9 @@ class HeroAI:
                         pk = c
                     else:
                         pk = 0.0
-                    if t.shared_pool is None:
-                        v += w["kill"] * p * pk * thr * (0.2 if t.is_corpse else 1.0)
+                    v += w["kill"] * p * pk * thr
+                if c > 0:  # crits relieve party stress
+                    v += p * c * 3.0 * self.stress_danger(hero.stress) * 2
             for name in battle.skill_effects(hero, sk):
                 e = battle.gd.effects.get(name)
                 if not e or battle._is_attack_modifier(e):
@@ -201,16 +255,16 @@ class HeroAI:
                 if tt == "target" and not t.is_corpse:
                     ech = self.effect_chance(battle, hero, t, e, sk) * p
                     if "stun" in e and not t.stunned:
-                        v += w["stun"] * ech * thr
+                        v += w["stun"] * ech * thr / turns
                     if "dotBleed" in e or "dotPoison" in e:
                         tot = (_f(e, "dotBleed") + _f(e, "dotPoison")) * _f(e, "duration", 3)
-                        v += w["dot"] * ech * min(tot, hp)
+                        v += w["dot"] * ech * min(tot, hp) / max(1.0, hp) * thr * max(1.0, hp / self.DPS_EST)
                     if "tag" in e and t.marked <= 0:
-                        v += w["mark"] * ech * (4 + self._mark_synergy(battle, hero))
+                        v += w["mark"] * ech * (1 + self._mark_synergy(battle, hero))
                     if any(k in e for k in ("combat_stat_buff", "buff_ids", "debuffenemy")):
-                        v += w["buff"] * ech * 0.25 * thr
+                        v += w["buff"] * ech * 0.15 * thr
                     if "push" in e or "pull" in e:
-                        v += ech * 1.0
+                        v += ech * 0.5
                     if "unstealth" in e and t.stealth:
                         v += ech * 3.0
                 elif tt in ("performer", "performer_group_other") and t is targets[0]:
@@ -225,38 +279,39 @@ class HeroAI:
                 for name in sk.effects:
                     e = battle.gd.effects.get(name)
                     if e and first(e, "keyStatus") == "tagged":
-                        s += 4.0
+                        s += 3.0
         return s
 
     def _self_effect_value(self, battle, hero, e) -> float:
         v = 0.0
         if "healstress" in e:
-            v += min(_f(e, "healstress"), hero.stress) * self.w["stress"]
+            v += min(_f(e, "healstress"), hero.stress) * self.stress_danger(hero.stress) * self.w["stress"]
         if "heal" in e:
-            v += min(_f(e, "heal"), hero.max_hp - hero.hp) * 0.8
+            v += min(_f(e, "heal"), hero.max_hp - hero.hp) * self.hp_danger(hero.hp_ratio)
         if any(k in e for k in ("combat_stat_buff", "buff_ids")) and _f(e, "chance", 1) > 0:
-            v += 1.5
+            v += 1.0
         if "riposte" in e and hero.riposte is None:
-            v += 4.0
+            v += 3.0
         return v
+
+    def _pressure(self, battle, hero) -> float:
+        enemies = battle.enemies(hero, include_corpses=False)
+        return min(2.0, sum(self.threat(battle, m) for m in enemies) / 20.0)
 
     def _score_support(self, battle, hero, sk, target):
         w = self.w
         targets = battle.targets_for(hero, sk) if sk.target.aoe else [target if target is not None else hero]
-        enemies = [m for m in battle.enemies(hero, include_corpses=False)]
-        pressure = sum(self.threat(battle, m) for m in enemies) / 10.0
+        pressure = self._pressure(battle, hero)
         total = 0.0
         for t in targets:
             v = 0.0
             if sk.heal is not None:
                 amt = (sk.heal[0] + sk.heal[1]) / 2 * (1 + hero.sum_buffs("hp_heal_percent"))
                 amt *= max(0.0, 1 + t.sum_buffs("hp_heal_received_percent"))
-                missing = t.max_hp - t.hp
-                eff = min(amt, missing)
-                urg = 1.0 + 2.0 * (1 - t.hp_ratio)
-                v += w["heal"] * eff * urg * (0.5 + 0.5 * min(2.0, pressure))
+                eff = min(amt, t.max_hp - t.hp)
+                v += w["heal"] * eff * self.hp_danger(t.hp_ratio) * (0.6 + 0.4 * pressure)
                 if t.deaths_door:
-                    v += w["heal"] * 30.0
+                    v += w["heal"] * 35.0
             for name in battle.skill_effects(hero, sk):
                 e = battle.gd.effects.get(name)
                 if not e:
@@ -268,26 +323,27 @@ class HeroAI:
                 if tt == "performer_group_other":
                     continue
                 if "healstress" in e:
-                    hs = _f(e, "healstress")
-                    v += w["stress"] * min(hs, rec.stress) * (0.5 + rec.stress / 100.0)
+                    hs = _f(e, "healstress") * (1 + hero.sum_buffs("stress_heal_percent"))
+                    v += w["stress"] * min(hs, rec.stress) * self.stress_danger(rec.stress)
                 if "heal" in e:
-                    v += w["heal"] * min(_f(e, "heal"), rec.max_hp - rec.hp) * (1 + (3 if rec.deaths_door else 0))
+                    v += w["heal"] * (min(_f(e, "heal"), rec.max_hp - rec.hp) * self.hp_danger(rec.hp_ratio)
+                                      + (35.0 if rec.deaths_door else 0.0))
                 if "cure" in e or "cure_bleed" in e or "cure_poison" in e:
-                    v += sum(d[1] * d[2] for d in rec.dots if d[0] in ("bleed", "poison")) * 0.8
+                    dot = sum(d[1] * d[2] for d in rec.dots if d[0] in ("bleed", "poison"))
+                    v += dot * (0.5 + self.hp_danger(rec.hp_ratio)) + (25.0 if rec.deaths_door and dot else 0)
                 if "guard" in e:
                     g = t if not first(e, "swap_source_and_target", False) else hero
                     guarded = hero if g is t else t
                     if guarded.guarded_by is None and g is not guarded:
-                        frag = 1 - guarded.hp_ratio + (0.5 if guarded.deaths_door else 0)
-                        v += w["buff"] * (3 + 12 * frag) * min(2.0, pressure)
+                        frag = self.hp_danger(guarded.hp_ratio) + (1.0 if guarded.deaths_door else 0)
+                        v += w["buff"] * 6.0 * frag * pressure
                 if "riposte" in e and rec.riposte is None:
-                    v += w["buff"] * 3.0 * min(2.0, pressure)
+                    v += w["buff"] * 2.5 * pressure
                 if any(k in e for k in ("combat_stat_buff", "buff_ids", "buff_type")) and "riposte" not in e:
-                    dup = any(b.source == name for b in rec.buffs)
-                    if not dup:
-                        v += w["buff"] * 2.5 * min(2.0, pressure)
+                    if not any(b.source == name for b in rec.buffs):
+                        v += w["buff"] * 2.0 * pressure * (0.5 if sk.target.aoe else 1.0)
                 if "tag" in e and tt == "performer" and rec.marked <= 0:
-                    v += 1.0
+                    v += 0.5
             total += v
         return total
 

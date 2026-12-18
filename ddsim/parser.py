@@ -12,6 +12,7 @@ from __future__ import annotations
 import re
 
 _TOKEN = re.compile(r'"([^"]*)"|(\S+)')
+_GLUED = re.compile(r"([%\d])\.(?=[A-Za-z_])")
 _NUM = re.compile(r"^[-+]?(\d+\.?\d*|\.\d+)(e[-+]?\d+)?$", re.I)
 
 
@@ -45,6 +46,8 @@ def parse_line(line: str):
         return None
     attrs: dict[str, list] = {}
     cur = None
+    # Game data sometimes glues an attribute onto a value ("-33%.on_hit"); split those.
+    rest = _GLUED.sub(r"\1 .", rest)
     for m in _TOKEN.finditer(rest):
         quoted = m.group(1) is not None
         tok = m.group(1) if quoted else m.group(2)

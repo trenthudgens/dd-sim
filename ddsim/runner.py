@@ -275,6 +275,7 @@ def summarize(results: list[dict]) -> dict:
         "win_rate": oc["win"] / n if n else 0.0,
         "loss_rate": oc["loss"] / n if n else 0.0,
         "timeout_rate": oc["timeout"] / n if n else 0.0,
+        "escape_rate": oc["escaped"] / n if n else 0.0,
         "flawless_rate": sum(1 for r, d in zip(results, deaths) if r["outcome"] == "win" and d == 0) / n if n else 0,
         "avg_rounds": statistics.mean(rounds) if rounds else 0.0,
         "avg_deaths": statistics.mean(deaths) if deaths else 0.0,
@@ -309,6 +310,8 @@ def format_summary(team: Team, scen: scenarios.Scenario, s: dict) -> str:
     L.append(f"Win rate      {s['win_rate']*100:6.1f}%   (95% CI {lo*100:.1f}-{hi*100:.1f}%)")
     L.append(f"Flawless win  {s['flawless_rate']*100:6.1f}%   (no hero deaths)")
     L.append(f"Party wipe    {s['loss_rate']*100:6.1f}%")
+    if s.get("escape_rate"):
+        L.append(f"Boss escaped  {s['escape_rate']*100:6.1f}%   (fled before dying - counts as not won)")
     if s["timeout_rate"]:
         L.append(f"Timeout       {s['timeout_rate']*100:6.1f}%   (hit round limit)")
     L.append(f"Avg rounds    {s['avg_rounds']:6.1f}")

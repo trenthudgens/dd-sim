@@ -93,7 +93,7 @@ def _conditions(battle, m, d, turn_idx) -> bool:
         return False
     if g("control_count_max") is not None and controlled > g("control_count_max"):
         return False
-    if g("performing_turn_min") is not None and turn_idx + 1 < g("performing_turn_min"):
+    if g("performing_turn_min") is not None and m.turns_taken < g("performing_turn_min"):
         return False
     if g("per_round_chance") is not None and battle.rng.random() >= g("per_round_chance"):
         return False
@@ -130,7 +130,7 @@ def choose(battle, m, turn_idx: int):
                     continue
                 desires.append((sid, w))
         elif t == "performing_turn_skill":
-            if data.get("performing_turn") == turn_idx + 1 or data.get("performing_turn") == turn_idx:
+            if data.get("performing_turn") == m.turns_taken:   # the monster's Nth turn this battle
                 if _skill_ok(battle, m, sk):
                     desires.append((sid, w))
         elif t == "stun_skill":

@@ -68,6 +68,7 @@ class Battle:
         self.turn_order: list = []
         self._apply_once_keys: set = set()
         self.summoned = 0
+        self.escaped = False
         self._setup_monsters(self.sides[1])
         self._darkness = self._darkness_row()
 
@@ -134,6 +135,8 @@ class Battle:
 
     def stat_prot(self, c, ctx):
         v = c.base["prot"] + c.sum_buffs("combat_stat_add", "protection_rating", ctx)
+        if c.base["prot"] >= 1.0:
+            return 1.0          # data uses PROT 1.0 for invulnerable objects
         return max(0.0, min(0.95, v))
 
     def stat_spd(self, c):
@@ -214,7 +217,10 @@ class Battle:
             return 0
         ctx = Ctx(self, actor, skill)
         if not skill.ignore_protection:
-            raw *= 1.0 - self.stat_prot(target, ctx)
+            prot = self.stat_prot(target, ctx)
+            if prot >= 1.0:
+                return 0
+            raw *= 1.0 - prot
         raw *= 1.0 + target.sum_buffs("damage_received_percent", "", ctx)
         return max(1, int(round(raw)))
 
@@ -264,7 +270,7 @@ class Battle:
                 self.turn_order = order
                 while order:
                     _, _, c, t = order.pop(0)
-                    if c.alive and not c.is_corpse and not c.captured:
+                    if c.alive and not c.is_corpse and not getattr(c, "_removed", False):
                         self.take_turn(c, t)
                         self._check_end()
                 self._round_end()
@@ -274,11 +280,11 @@ class Battle:
         return self.result(outcome)
 
     def _check_end(self):
-        if not any(h.alive and not h.captured for h in self.sides[0]) and \
+        if not any(h.alive and not getattr(h, "_removed", False) for h in self.sides[0]) and \
                 not any(h.alive and h.controlled for h in self.sides[1]):
             raise BattleOver("loss")
         if not any(m.alive and not m.is_corpse and not m.is_hero for m in self.sides[1]):
-            raise BattleOver("win")
+            raise BattleOver("escaped" if self.escaped else "win")
 
     def result(self, outcome: str) -> dict:
         heroes = self.all_heroes
@@ -316,6 +322,9 @@ class Battle:
         self._check_end()
 
     def _round_end(self):
+        for m in list(self.sides[1]):
+            if m.alive and m.prisoner is not None:
+                self._captor_tick(m)
         for m in list(self.sides[1]):
             if m.alive and not m.is_corpse and not m.is_hero:
                 monster_ai.bonus_turns(self, m, "is_round_finish")
@@ -383,7 +392,6 @@ class Battle:
         self._tick_dots(c)
         if not c.alive:
             return
-        self._captor_tick(c)
         self._companion_tick(c)
         if c.is_hero and c.controlled:
             self.stress_damage(c, float(self._controller_stress()), None)
@@ -406,13 +414,13 @@ class Battle:
             self.log(f"{c.name} is stunned")
             self._end_turn(c)
             return
-        if c.is_hero and c.captured:
+        if c.is_hero and getattr(c, "_removed", False):
             self._end_turn(c)
             return
         # --- choose and perform
         if c.is_hero and not c.controlled:
             handled = self._act_out(c)
-            if not c.alive or c.side != 0 or c.captured:
+            if not c.alive or c.side != 0 or getattr(c, "_removed", False):
                 return
             if not handled:
                 skill, target = self.hero_ai.choose(self, c)
@@ -975,6 +983,15 @@ class Battle:
                 self.release_prisoner(h.captured_by)
 
     def _monster_death(self, m: Combatant, actor, crit, dot):
+        cf = m.mclass.get("captor_full") if m.mclass else None
+        if cf is not None and first(cf, "switch_class_on_death", True) is not False:
+            # e.g. the Hag's cauldron: breaking it frees the hero and it reverts to empty
+            self.log(f"  {m.name} is broken open")
+            if m.prisoner is not None:
+                self.release_prisoner(m)
+            else:
+                self._captor_empty(m)
+            return
         dc = m.mclass.get("death_class") if m.mclass else None
         if dc and not m.is_corpse:
             mid = str(first(dc, "monster_class_id", ""))
@@ -1060,7 +1077,7 @@ class Battle:
     # ================================================================ movement
     def move(self, c: Combatant, n: int):
         """Move c back by n (negative = forward)."""
-        if not c.alive or c.immobilized or n == 0:
+        if not c.alive or c.immobilized or n == 0 or c not in self.sides[c.side]:
             return
         side = self.sides[c.side]
         i = side.index(c)
@@ -1194,11 +1211,11 @@ class Battle:
                     break
             m = build_monster(self.gd, pick)
             ranks = first(e, "summon_ranks", None)
-            self.sides[side].append(m)
-            if ranks is not None:
+            cur = self.sides[side]
+            if ranks is None:
+                cur.insert(0, m)        # summons appear in front by default
+            else:
                 want = min(int(ch) for ch in str(ranks))
-                cur = self.sides[side]
-                cur.remove(m)
                 idx, r = 0, 1
                 while idx < len(cur) and r < want:
                     r += cur[idx].size
@@ -1395,11 +1412,11 @@ class Battle:
             self.move(r, int(_f(e, "push")))
         if "pull" in e:
             self.move(r, -int(_f(e, "pull")))
-        if "shuffletarget" in e and not r.immobilized:
+        if "shuffletarget" in e and not r.immobilized and r in self.sides[r.side]:
             side = self.sides[r.side]
             side.remove(r)
             side.insert(self.rng.randrange(len(side) + 1), r)
-        if "shuffleparty" in e:
+        if "shuffleparty" in e and r.alive:
             side = self.sides[r.side]
             fixed = [m for m in side if m.immobilized]
             mov = [m for m in side if not m.immobilized]
@@ -1410,6 +1427,9 @@ class Battle:
             self.summon(r if r is not None else actor, e)
         if "kill" in e:
             if r.alive:
+                if r is actor and skill is not None and "escape" in skill.id:
+                    self.escaped = True
+                    self.log(f"  {r.name} ESCAPES")
                 self.kill(r, None)
         if "capture" in e:
             self.capture(actor, r, e)
