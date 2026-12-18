@@ -922,7 +922,9 @@ class Battle:
         before = h.stress
         h.stress = min(200.0, h.stress + amount)
         h.peak_stress = max(h.peak_stress, h.stress)
-        if source is not None:
+        if source is not None and source.is_hero and source.side == h.side:
+            self._stress_src = (source.cls_id, "affliction act-out")
+        elif source is not None:
             self._stress_src = self._src(source, self.current_skill if source is self.current_actor else None)
         elif self.current_actor is not None and self.current_actor.side != h.side:
             self._stress_src = self._src(self.current_actor, self.current_skill)

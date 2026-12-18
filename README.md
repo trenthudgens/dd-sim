@@ -18,8 +18,8 @@ Avg rounds      14.0
 ...
 Hero                Death     DD  Afflict  Virtue HeartAtk PeakStr EndStr    Dmg Kills Captured
 hellion             ...
-How heroes died (... deathblow 85%, heart_attack 14%; first death avg round 13.2):
-   63.9%  deathblow        hag                  hag_tenderize
+How heroes died (2219 deaths; deathblow 89%, heart_attack 11%; first death avg round 18.6):
+   62.2%  deathblow        hag                  hag_tenderize
    ...
 ```
 
