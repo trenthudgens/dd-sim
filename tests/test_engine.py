@@ -132,6 +132,34 @@ class EngineTests(unittest.TestCase):
         b.summon(nec, e)
         self.assertIsNot(b.sides[1][0], nec)
 
+    def test_fuse_makes_cannon_fire(self):
+        b = self.make(monsters=("brigand_cutthroat_C", "brigand_cannon_C", "brigand_fuseman_C", "brigand_fusilier_C"))
+        fuse = next(m for m in b.sides[1] if m.base_class == "brigand_fuseman")
+        cannon = next(m for m in b.sides[1] if m.base_class == "brigand_cannon")
+        b.perform(fuse, next(s for s in fuse.skills if s.id == "light_fuse"), cannon)
+        from ddsim import monster_ai
+        monster_ai.bonus_turns(b, cannon, "is_round_in_progress")
+        self.assertIn(cannon.last_skill, ("cannon_boom", "cannon_misfire"))
+
+    def test_hitting_wilbur_provokes_prince(self):
+        b = self.make(monsters=("swine_prince_C", "swine_piglet_C"))
+        prince = next(m for m in b.sides[1] if m.base_class == "swine_prince")
+        wilbur = next(m for m in b.sides[1] if m.base_class == "swine_piglet")
+        hel = b.sides[0][1]
+        b.perform(hel, hel.skills[0], wilbur)
+        b.last_damaged = [wilbur]
+        from ddsim import monster_ai
+        monster_ai.bonus_turns(b, prince, "is_round_in_progress")
+        self.assertEqual(prince.last_skill, "obliterate_enraged")
+        self.assertGreater(HeroAI()._retaliation(b, wilbur), 0)
+
+    def test_riposte_valued_under_pressure(self):
+        b = self.make(heroes=("man_at_arms", "highwayman", "houndmaster", "vestal"),
+                      monsters=("brigand_cutthroat_C", "brigand_cutthroat_C", "brigand_fusilier_C"))
+        maa = b.sides[0][0]
+        e = self.gd.effects["MAA Riposte 5"]
+        self.assertGreater(HeroAI()._riposte_value(b, maa, e), 3.0)
+
     def test_dd_talisman_blocks_darkest_eye(self):
         hs = [build_hero(self.gd, HeroSpec("crusader", trinkets=("dd_trinket",)), DEFAULT_LOADOUTS["crusader"])]
         b = Battle(self.gd, hs, ["templar_ranged_mb_D"], random.Random(1), HeroAI())

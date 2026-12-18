@@ -120,6 +120,8 @@ class Battle:
         self._meta_cache = _GLOBAL_META.setdefault(id(gd), {})
         self._skill_meta_cache = _GLOBAL_SKILL_META.setdefault(id(gd), {})
         self.current_skill = None
+        self.last_skill_id = None       # last skill used by anyone (for 'last_skill' bonus turns)
+        self.last_damaged = []          # combatants damaged by the most recent action
         self._dot_src = None
         self._stress_src = None
         self._setup_monsters(self.sides[1])
@@ -336,6 +338,11 @@ class Battle:
                     if c.alive and not c.is_corpse and not getattr(c, "_removed", False):
                         self.take_turn(c, t)
                         self._check_end()
+                        if order:   # post-turn bonus actions mid-round (round-finish ones run in _round_end)
+                            for m in list(self.sides[1]):
+                                if m.alive and not m.is_corpse and not m.is_hero:
+                                    monster_ai.bonus_turns(self, m, "is_round_in_progress")
+                            self._check_end()
                 self._round_end()
                 self._check_end()
         except BattleOver as e:
@@ -744,6 +751,8 @@ class Battle:
         actor.skill_uses[skill.id] = actor.skill_uses.get(skill.id, 0) + 1
         actor.turn_skill_uses[skill.id] = actor.turn_skill_uses.get(skill.id, 0) + 1
         actor.last_skill = skill.id
+        self.last_skill_id = skill.id
+        self.last_damaged = []
         use_key = object()
         self._apply_once_keys = set()
         cd = monster_ai.cooldown_for(self, actor, skill)
@@ -1019,6 +1028,7 @@ class Battle:
             return
         if actor is not None:
             actor.dmg_dealt += amount
+        self.last_damaged.append(tgt)
         if tgt.shared_pool is not None:
             p = tgt.shared_pool
             p["hp"] -= amount

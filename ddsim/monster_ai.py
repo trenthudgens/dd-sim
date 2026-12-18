@@ -67,6 +67,8 @@ def _conditions(battle, m, d, turn_idx) -> bool:
         return False
     if g("heroes_min") is not None and len(heroes) < g("heroes_min"):
         return False
+    if g("heroes_max") is not None and len(heroes) > g("heroes_max"):
+        return False
     marked = sum(1 for h in heroes if h.marked > 0)
     if g("marked_heroes_min") is not None and marked < g("marked_heroes_min"):
         return False
@@ -290,15 +292,29 @@ def _filter(cands, data):
 
 
 def bonus_turns(battle, m, phase: str):
-    """Bonus actions outside the normal initiative order (e.g. round start / finish)."""
+    """Bonus actions outside the normal initiative order.
+
+    phase is "is_round_start", "is_round_in_progress" (after a turn mid-round) or
+    "is_round_finish" (after the round's last turn). Mid-round triggers also need
+    is_post_turn, per the brain data.
+    """
     for d in _brain(battle, m).get("bonus_initiative_desires", []):
         data = d.get("data", {})
         if not data.get(phase):
             continue
+        if phase == "is_round_in_progress" and not data.get("is_post_turn"):
+            continue
         t = d.get("type")
+        if t == "death":
+            continue
+        lim = data.get("monsters_size_limit")
+        if lim is not None and sum(x.size for x in _monsters(battle)) > lim:
+            continue
+        if not _conditions(battle, m, data, 0):
+            continue
         ok = False
         if t == "guaranteed":
-            ok = _conditions(battle, m, data, 0)
+            ok = True
         elif t == "hp_ratio_threshold":
             thr = data.get("health_ratio_threshold", 0.5)
             ok = (m.hp_ratio < thr) if data.get("is_under_threshold", True) else (m.hp_ratio >= thr)
@@ -306,7 +322,10 @@ def bonus_turns(battle, m, phase: str):
             n = sum(1 for x in _monsters(battle) if x.base_class == data.get("ally_base_class_id"))
             ok = data.get("ally_count_min", 0) <= n <= data.get("ally_count_max", 99)
         elif t == "last_skill":
-            ok = m.last_skill == data.get("last_combat_skill_id")
+            ok = battle.last_skill_id == data.get("last_combat_skill_id")
+        elif t == "ally_last_damaged":
+            ok = any(x.side == m.side and x is not m and x.base_class == data.get("ally_base_class_id")
+                     for x in battle.last_damaged)
         if not ok:
             continue
         if data.get("ignore_if_stun") is not False and m.stunned:

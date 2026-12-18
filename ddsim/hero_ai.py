@@ -15,6 +15,7 @@ stress relief can be compared.
 """
 from __future__ import annotations
 
+from . import monster_ai
 from .combatant import Ctx
 from .parser import first
 
@@ -107,29 +108,8 @@ class HeroAI:
         elif m.is_hero:            # a controlled ally on the enemy side
             v = -20.0
         else:
-            vals = []
-            for sk in m.skills:
-                d = 0.0
-                if sk.dmg_range:
-                    d = (sk.dmg_range[0] + sk.dmg_range[1]) / 2 * (1 + sk.crit)
-                    if sk.target.aoe:
-                        d *= min(4, max(1, len(sk.target.ranks))) * 0.7
-                for name in sk.effects:
-                    e = battle.gd.effects.get(name)
-                    if not e:
-                        continue
-                    if "stress" in e:
-                        d += _f(e, "stress") * 0.8 * (2.5 if sk.target.aoe else 1)
-                    if "dotBleed" in e or "dotPoison" in e:
-                        d += (_f(e, "dotBleed") + _f(e, "dotPoison")) * _f(e, "duration", 3) * 0.5
-                    if "stun" in e:
-                        d += 5
-                    if "capture" in e or "control" in e:
-                        d += 15
-                    if "summon_monsters" in e:
-                        d += 6
-                vals.append(d)
-            v = (sum(vals) / len(vals) if vals else 1.0) * max(1, m.turns_per_round)
+            v = self._skill_threat(battle, m) * max(1, m.turns_per_round)
+            v += self._trigger_threat(battle, m)
             if m.prisoner is not None:
                 # Freeing only matters as the prisoner gets hurt or stressed; captors
                 # usually re-grab next round, so killing the grabber is often better.
@@ -153,6 +133,70 @@ class HeroAI:
                         v += 12.0
             v = max(1.0, v)
         self._threat_cache[m.uid] = v
+        return v
+
+    def _skill_threat(self, battle, m) -> float:
+        """Expected HP-equivalent value of one of m's actions, weighted by its brain's
+        skill preferences when it has specific-skill desires."""
+        vals = {sk.id: self._one_skill_threat(battle, sk) for sk in m.skills}
+        if not vals:
+            return 1.0
+        brain = monster_ai._brain(battle, m)
+        wts = {x["data"].get("combat_skill_id"): float(x["data"].get("base_chance", 0))
+               for x in brain.get("skill_selection_desires", []) if x.get("type") == "specific_skill"}
+        wts = {k: w for k, w in wts.items() if k in vals and w > 0}
+        if wts:
+            return sum(vals[k] * w for k, w in wts.items()) / sum(wts.values())
+        return sum(vals.values()) / len(vals)
+
+    def _one_skill_threat(self, battle, sk) -> float:
+        if True:
+            d = 0.0
+            if sk.dmg_range:
+                d = (sk.dmg_range[0] + sk.dmg_range[1]) / 2 * (1 + sk.crit)
+                if sk.target.aoe:
+                    d *= min(4, max(1, len(sk.target.ranks))) * 0.7
+            for name in sk.effects:
+                e = battle.gd.effects.get(name)
+                if not e:
+                    continue
+                if "stress" in e:
+                    d += _f(e, "stress") * 0.8 * (2.5 if sk.target.aoe else 1)
+                if "dotBleed" in e or "dotPoison" in e:
+                    d += (_f(e, "dotBleed") + _f(e, "dotPoison")) * _f(e, "duration", 3) * 0.5
+                if "stun" in e:
+                    d += 5
+                if "capture" in e or "control" in e:
+                    d += 15
+                if "summon_monsters" in e:
+                    d += 6
+            return d
+
+    def _retaliation(self, battle, t) -> float:
+        """Threat of bonus attacks that damaging t provokes (e.g. hitting Wilbur makes the
+        Swine Prince use Obliterate)."""
+        v = 0.0
+        for o in battle.sides[t.side]:
+            if o is t or not o.alive or o.is_hero or o.is_corpse:
+                continue
+            for d in monster_ai._brain(battle, o).get("bonus_initiative_desires", []):
+                data = d.get("data", {})
+                if d.get("type") == "ally_last_damaged" and data.get("ally_base_class_id") == t.base_class:
+                    sk = next((x for x in o.skills if x.id == data.get("combat_skill_id_override")), None)
+                    v += self._one_skill_threat(battle, sk) if sk else self._skill_threat(battle, o)
+        return v
+
+    def _trigger_threat(self, battle, m) -> float:
+        """Threat inherited from allies whose bonus turns m's skills trigger
+        (e.g. the Fuseman's light_fuse makes the Pounder's cannon fire)."""
+        mine = {sk.id for sk in m.skills}
+        v = 0.0
+        for o in battle.sides[1]:
+            if o is m or not o.alive or o.is_hero or o.is_corpse:
+                continue
+            for d in monster_ai._brain(battle, o).get("bonus_initiative_desires", []):
+                if d.get("type") == "last_skill" and d.get("data", {}).get("last_combat_skill_id") in mine:
+                    v += self._skill_threat(battle, o)
         return v
 
     def effect_chance_m(self, battle, actor, target, m, skill) -> float:
@@ -253,6 +297,9 @@ class HeroAI:
                     else:
                         pk = 0.0
                     v += w["kill"] * p * pk * thr
+                ret = self._retaliation(battle, t) if not t.is_corpse else 0.0
+                if ret:
+                    v -= p * ret
                 if c > 0:  # crits relieve party stress
                     v += p * c * 3.0 * self.stress_danger(hero.stress) * 2
             for m in battle.skill_metas(hero, sk):
@@ -269,7 +316,7 @@ class HeroAI:
                     if m.has_tag and t.marked <= 0:
                         v += w["mark"] * ech * (1 + self._mark_synergy(battle, hero))
                     if m.has_debuff:
-                        v += w["buff"] * ech * 0.15 * thr
+                        v += w["buff"] * ech * self._debuff_value(battle, t, e, thr)
                     if m.has_move:
                         v += ech * 0.5
                     if m.has_unstealth and t.stealth:
@@ -289,16 +336,186 @@ class HeroAI:
                         s += 3.0
         return s
 
+    # ------------------------------------------------------------------ incoming pressure
+    def _incoming(self, battle, hero) -> dict:
+        """Expected attacks/damage/stress per round on `hero` from the current enemies.
+
+        attackers: [(monster, attacks per round that can hit hero)] - used for riposte value
+        single:    damage per round from single-target attacks (what a guard would absorb)
+        aoe:       damage per round from AoE attacks
+        stress:    stress per round
+        """
+        key = ("inc", hero.uid)
+        if key in self._threat_cache:
+            return self._threat_cache[key]
+        heroes = [h for h in battle.allies(hero) if h.is_hero]
+        rank = battle.rank_of(hero)
+        enemies = [m for m in battle.enemies(hero, include_corpses=False) if not m.is_hero]
+        triggers = set()
+        for m in enemies:
+            triggers |= {sk.id for sk in m.skills}
+        out = {"attackers": [], "single": 0.0, "aoe": 0.0, "stress": 0.0}
+        for m in enemies:
+            turns = float(m.turns_per_round)
+            if turns <= 0:
+                fired = any(d.get("type") == "last_skill" and d.get("data", {}).get("last_combat_skill_id") in triggers
+                            for d in monster_ai._brain(battle, m).get("bonus_initiative_desires", []))
+                turns = 0.7 if fired else 0.0
+            if turns <= 0 or m.stunned:
+                turns *= 0.0 if turns <= 0 else 0.5
+            if turns <= 0:
+                continue
+            mrank = battle.rank_of(m)
+            brain = monster_ai._brain(battle, m)
+            wts = {x["data"].get("combat_skill_id"): float(x["data"].get("base_chance", 0))
+                   for x in brain.get("skill_selection_desires", []) if x.get("type") == "specific_skill"}
+            usable = [sk for sk in m.skills if sk.target.side == "enemy" and (not sk.launch or mrank in sk.launch)]
+            if not usable:
+                continue
+            ws = [wts.get(sk.id, 0.0) for sk in usable] if wts and any(wts.get(sk.id) for sk in usable) \
+                else [1.0] * len(usable)
+            tot = sum(ws) or 1.0
+            n_att = 0.0
+            for sk, wgt in zip(usable, ws):
+                if wgt <= 0 or rank not in sk.target.ranks:
+                    continue
+                share = wgt / tot
+                if sk.target.aoe:
+                    p_t = 1.0
+                else:
+                    p_t = 1.0 / max(1, sum(1 for h in heroes if battle.rank_of(h) in sk.target.ranks))
+                hit = battle.hit_chance(m, hero, sk)
+                n = turns * share * p_t
+                n_att += n
+                if sk.dmg_range:
+                    d = n * hit * (sk.dmg_range[0] + sk.dmg_range[1]) / 2 * (1 + sk.crit)
+                    out["aoe" if sk.target.aoe else "single"] += d
+                for name in sk.effects:
+                    e = battle.gd.effects.get(name)
+                    if e and "stress" in e:
+                        out["stress"] += n * hit * _f(e, "stress")
+            if n_att > 0:
+                out["attackers"].append((m, n_att))
+        self._threat_cache[key] = out
+        return out
+
+    def _riposte_value(self, battle, hero, e) -> float:
+        """HP-equivalent value of a riposte stance: expected counterattacks over its
+        duration, valued like ordinary damage (threat removed)."""
+        rs = hero.riposte_skill
+        if rs is None or hero.riposte is not None:
+            return 0.0
+        dur = max(1.0, _f(e, "duration", 3))
+        dlo, dhi = _f(e, "damage_low_multiply"), _f(e, "damage_high_multiply")
+        acc, crit_add = _f(e, "attack_rating_add"), _f(e, "crit_chance_add")
+        trig = _f(e, "riposte_on_hit_chance_add", 1.0)
+        v = 0.0
+        for m, n in self._incoming(battle, hero)["attackers"]:
+            p = min(0.95, battle.hit_chance(hero, m, rs) + acc)
+            lo, hi = battle.damage_range(hero, m, rs, (dlo, dhi))
+            prot = battle.stat_prot(m, Ctx(battle, hero, rs))
+            c = min(1.0, battle.crit_chance(hero, m, rs) + crit_add)
+            avg = ((1 - c) * (lo + hi) / 2 + c * hi * 1.5) * (1 - prot)
+            hp = max(1.0, m.cur_hp)
+            # ~0.6: the fight may end, the stance may be cleared, the riposter may be stunned or die
+            dmg = min(hp, n * dur * 0.6 * trig * p * avg)
+            v += self.w["damage"] * dmg / max(hp, self.DPS_EST) * self.threat(battle, m)
+        return v
+
+    def _guard_value(self, battle, guard, guarded, dur) -> float:
+        inc = self._incoming(battle, guarded)["single"]
+        worse = (self.hp_danger(guarded.hp_ratio) + (1.0 if guarded.deaths_door else 0.0)) \
+            - 0.7 * (self.hp_danger(guard.hp_ratio) + (1.0 if guard.deaths_door else 0.0))
+        return max(0.0, inc * min(dur, 3.0) * 0.7 * worse)
+
+    @staticmethod
+    def _effect_stats(battle, e) -> list:
+        """[(stat, amount)] an effect changes: combat_stat keys and library buffs. Conditional
+        library buffs (rule_type other than 'always') count half."""
+        from .battle import STAT_ATTRS
+        out = []
+        if "combat_stat_buff" in e:
+            for k, (_st, sub) in STAT_ATTRS.items():
+                if k in e:
+                    out.append((sub, _f(e, k)))
+        ids = e.get("buff_ids")
+        for bid in ids if isinstance(ids, list) else ([] if ids is None else [ids]):
+            b = battle.gd.buffs.get(str(bid))
+            if not isinstance(b, dict):
+                continue
+            st = b.get("stat_type", "")
+            if st in ("combat_stat_add", "combat_stat_multiply"):
+                st = b.get("stat_sub_type", "")
+            amt = float(b.get("amount", 0) or 0)
+            if b.get("rule_type", "always") != "always":
+                amt *= 0.5
+            out.append((st, amt))
+        return out
+
+    def _debuff_value(self, battle, t, e, thr) -> float:
+        """HP-equivalent value of a debuff on enemy t: extra party damage it enables, or
+        enemy damage it prevents, over (up to) three rounds."""
+        stats = self._effect_stats(battle, e)
+        if not stats:
+            return 0.1 * thr
+        dur = min(3.0, max(1.0, _f(e, "duration", 3)))
+        n_en = max(1, len(battle.enemies(t, include_corpses=False)))
+        hp = max(1.0, t.cur_hp)
+        party_dmg = self.DPS_EST / n_en          # party damage into t per round
+        per_dmg = thr / max(hp, self.DPS_EST)     # threat removed per point of damage
+        v = 0.0
+        for st, amt in stats:
+            if st == "defense_rating" and amt < 0:
+                v += party_dmg * min(0.5, -amt / 0.7) * dur * per_dmg
+            elif st == "protection_rating" and amt < 0:
+                v += party_dmg * min(0.8, -amt) * dur * per_dmg
+            elif st in ("crit_received_chance",) and amt > 0:
+                v += party_dmg * amt * 0.5 * dur * per_dmg
+            elif st in ("damage_low", "damage_high") and amt < 0:
+                v += thr * min(1.0, -amt) * dur * 0.5 * 0.5    # half each for low/high
+            elif st == "attack_rating" and amt < 0:
+                v += thr * min(0.6, -amt / 0.7) * dur * 0.5
+            elif st == "crit_chance" and amt < 0:
+                v += thr * -amt * 0.5 * dur * 0.5
+            elif st == "speed_rating" and amt < 0:
+                v += 0.3
+            elif amt != 0:
+                v += 0.05 * thr
+        return min(v, 0.5 * thr)
+
+    def _buff_value(self, battle, rec, e, name, aoe) -> float:
+        """Defensive buffs valued by the damage/stress they should prevent; others flat."""
+        if any(b.source == name for b in rec.buffs):
+            return 0.0
+        stats = self._effect_stats(battle, e)
+        dur = 3.0 if str(first(e, "buff_duration_type", "")) == "combat_end" \
+            else min(3.0, max(1.0, _f(e, "duration", 2)))
+        inc = self._incoming(battle, rec)
+        danger = 0.25 + self.hp_danger(rec.hp_ratio)
+        v, other = 0.0, False
+        for st, amt in stats:
+            if st == "defense_rating":
+                v += (inc["single"] + inc["aoe"]) * min(0.6, amt / 0.7) * dur * danger
+            elif st == "protection_rating":
+                v += (inc["single"] + inc["aoe"]) * min(0.8, amt) * dur * danger
+            elif st == "stress_dmg_received_percent" and amt < 0:
+                v += inc["stress"] * min(1.0, -amt) * dur * self.w["stress"] * (0.2 + self.stress_danger(rec.stress))
+            else:
+                other = True
+        if other or not stats:
+            v += 2.0 * self._pressure(battle, rec) * (0.5 if aoe else 1.0)
+        return self.w["buff"] * v
+
     def _self_effect_value(self, battle, hero, e) -> float:
         v = 0.0
         if "healstress" in e:
             v += min(_f(e, "healstress"), hero.stress) * self.stress_danger(hero.stress) * self.w["stress"]
         if "heal" in e:
             v += min(_f(e, "heal"), hero.max_hp - hero.hp) * self.hp_danger(hero.hp_ratio)
-        if any(k in e for k in ("combat_stat_buff", "buff_ids")) and _f(e, "chance", 1) > 0:
-            v += 1.0
-        if "riposte" in e and hero.riposte is None:
-            v += 3.0
+        if "riposte" in e:
+            v += self._riposte_value(battle, hero, e)
+        elif any(k in e for k in ("combat_stat_buff", "buff_ids")) and _f(e, "chance", 1) > 0:
+            v += self._buff_value(battle, hero, e, str(first(e, "name", "")), False) * 0.5
         return v
 
     def _pressure(self, battle, hero) -> float:
@@ -342,13 +559,11 @@ class HeroAI:
                     g = t if not first(e, "swap_source_and_target", False) else hero
                     guarded = hero if g is t else t
                     if guarded.guarded_by is None and g is not guarded:
-                        frag = self.hp_danger(guarded.hp_ratio) + (1.0 if guarded.deaths_door else 0)
-                        v += w["buff"] * 6.0 * frag * pressure
-                if "riposte" in e and rec.riposte is None:
-                    v += w["buff"] * 2.5 * pressure
-                if any(k in e for k in ("combat_stat_buff", "buff_ids", "buff_type")) and "riposte" not in e:
-                    if not any(b.source == name for b in rec.buffs):
-                        v += w["buff"] * 2.0 * pressure * (0.5 if sk.target.aoe else 1.0)
+                        v += w["buff"] * self._guard_value(battle, g, guarded, _f(e, "duration", 2))
+                if "riposte" in e:
+                    v += self._riposte_value(battle, rec, e)
+                elif any(k in e for k in ("combat_stat_buff", "buff_ids", "buff_type")):
+                    v += self._buff_value(battle, rec, e, name, sk.target.aoe)
                 if "tag" in e and tt == "performer" and rec.marked <= 0:
                     v += 0.5
             total += v
