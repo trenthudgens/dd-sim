@@ -1,0 +1,438 @@
+"""Hero (player) decision making.
+
+Two layers:
+
+1. **Rules** (optional, per hero): an ordered list of strings like
+   ``"divine_grace @lowest_hp if ally_min_hp < 0.4"``. The first rule whose
+   condition holds and whose skill is usable with a valid target is taken.
+2. **Utility AI** (default fallback): scores every legal (skill, target) pair
+   using the engine's own combat math (hit/crit odds, damage after PROT, kill
+   probability, stun/DoT odds vs resistances, healing urgency, stress) and
+   picks the best one.
+
+Scores are in rough "HP-equivalent" units so damage, healing, stuns and
+stress relief can be compared.
+"""
+from __future__ import annotations
+
+from .combatant import Ctx
+from .parser import first
+
+# Sensible default 4-skill loadouts (override per hero in a team file).
+DEFAULT_LOADOUTS = {
+    "abomination": ("manacles", "rage", "slam", "absolution"),
+    "antiquarian": ("festering_vapours", "invigorating_vapours", "protect_me", "fortifying_vapours"),
+    "arbalest": ("sniper_shot", "sniper_mark", "battlefield_bandage", "suppressing_fire"),
+    "bounty_hunter": ("collect_bounty", "target_tag", "uppercut", "finish_him"),
+    "crusader": ("smite", "zealous_accusation", "stunning_blow", "inspiring_cry"),
+    "grave_robber": ("lunge", "flashing_daggers", "thrown_dagger", "poison_dart"),
+    "hellion": ("wicked_hack", "iron_swan", "if_it_bleeds", "adrenaline_rush"),
+    "highwayman": ("wicked_slice", "pistol_shot", "point_blank_shot", "duelist_advance"),
+    "houndmaster": ("hounds_rush", "howl", "guard_dog", "blackjack"),
+    "jester": ("dirk_stab", "harvest", "slice_off", "inspiring_tune"),
+    "leper": ("chop", "hew", "intimidate", "solemnity"),
+    "man_at_arms": ("rampart", "bellow", "defender", "retribution"),
+    "occultist": ("bloodlet", "abyssal_artillery", "weakening_curse", "wyrd_reconstruction"),
+    "plague_doctor": ("noxious_blast", "plague_grenade", "blinding_gas", "battlefield_medicine"),
+    "vestal": ("judgement", "dazzling_light", "divine_grace", "gods_comfort"),
+}
+
+HERO_ALIASES = {
+    "abom": "abomination", "antiq": "antiquarian", "arb": "arbalest", "bh": "bounty_hunter",
+    "cru": "crusader", "crus": "crusader", "gr": "grave_robber", "hel": "hellion", "hm": "houndmaster",
+    "hwm": "highwayman", "hwy": "highwayman", "jes": "jester", "lep": "leper", "maa": "man_at_arms",
+    "occ": "occultist", "pd": "plague_doctor", "ves": "vestal",
+}
+
+
+def _f(e, k, d=0.0):
+    v = first(e, k, d)
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return d
+
+
+class HeroAI:
+    def __init__(self, rules: dict | None = None, weights: dict | None = None):
+        self.rules = rules or {}          # hero name or class -> list[str]
+        self.w = {"damage": 1.0, "kill": 1.5, "stun": 1.0, "dot": 0.8, "heal": 1.0, "stress": 0.6,
+                  "buff": 1.0, "mark": 1.0}
+        if weights:
+            self.w.update(weights)
+        self._threat_cache = {}
+        self._compiled = {k: [_compile_rule(r) for r in v] for k, v in self.rules.items()}
+
+    # ------------------------------------------------------------------ entry
+    def choose(self, battle, hero):
+        self._threat_cache = {}
+        rules = self._compiled.get(hero.name) or self._compiled.get(hero.cls_id)
+        if rules:
+            for rule in rules:
+                res = rule(battle, hero, self)
+                if res is not None:
+                    return res
+        return self.best_action(battle, hero)
+
+    def best_action(self, battle, hero):
+        best, best_v = (None, None), 0.0
+        for sk in hero.skills:
+            if not battle.can_use(hero, sk):
+                continue
+            cands = battle.targets_for(hero, sk)
+            if not cands:
+                continue
+            if sk.target.aoe or sk.target.side == "self":
+                v = self.score(battle, hero, sk, None)
+                if v > best_v:
+                    best, best_v = (sk, cands[0]), v
+            else:
+                for t in cands:
+                    v = self.score(battle, hero, sk, t)
+                    if v > best_v:
+                        best, best_v = (sk, t), v
+        if best[0] is None or best_v < 1.0:
+            mv = self._move_action(battle, hero)
+            if mv is not None:
+                return mv
+        return best
+
+    # ------------------------------------------------------------------ helpers
+    def threat(self, battle, m) -> float:
+        """Expected HP-equivalent damage per round the monster threatens."""
+        if m.uid in self._threat_cache:
+            return self._threat_cache[m.uid]
+        if m.is_corpse:
+            v = 0.5
+        elif m.is_hero:            # a controlled ally on the enemy side
+            v = -20.0
+        else:
+            vals = []
+            for sk in m.skills:
+                d = 0.0
+                if sk.dmg_range:
+                    d = (sk.dmg_range[0] + sk.dmg_range[1]) / 2 * (1 + sk.crit)
+                    if sk.target.aoe:
+                        d *= min(4, max(1, len(sk.target.ranks))) * 0.7
+                for name in sk.effects:
+                    e = battle.gd.effects.get(name)
+                    if not e:
+                        continue
+                    if "stress" in e:
+                        d += _f(e, "stress") * 0.8 * (2.5 if sk.target.aoe else 1)
+                    if "dotBleed" in e or "dotPoison" in e:
+                        d += (_f(e, "dotBleed") + _f(e, "dotPoison")) * _f(e, "duration", 3) * 0.5
+                    if "stun" in e:
+                        d += 5
+                    if "capture" in e or "control" in e:
+                        d += 15
+                    if "summon_monsters" in e:
+                        d += 6
+                vals.append(d)
+            v = (sum(vals) / len(vals) if vals else 1.0) * max(1, m.turns_per_round)
+            if m.prisoner is not None:
+                v += 25.0     # freeing a captured hero is urgent
+            v = max(1.0, v)
+        self._threat_cache[m.uid] = v
+        return v
+
+    def effect_chance(self, battle, actor, target, e, skill, crit=False) -> float:
+        ch = _f(e, "chance", 1.0)
+        kind = battle._resist_kind(e)
+        if kind:
+            from .battle import CHANCE_BUFF
+            ck = CHANCE_BUFF.get(kind)
+            if ck:
+                ch += actor.sum_buffs(ck, "", Ctx(battle, target, skill))
+            ch -= battle.resist(target, kind, Ctx(battle, actor, skill))
+        return max(0.0, min(1.0, ch))
+
+    # ------------------------------------------------------------------ scoring
+    def score(self, battle, hero, sk, target) -> float:
+        if sk.target.side == "enemy":
+            return self._score_attack(battle, hero, sk, target)
+        return self._score_support(battle, hero, sk, target)
+
+    def _score_attack(self, battle, hero, sk, target):
+        w = self.w
+        if sk.target.aoe:
+            targets = battle.targets_for(hero, sk)
+        else:
+            targets = [target]
+            if not sk.ignore_guard and target.guarded_by is not None and target.guarded_by.alive:
+                targets = [target.guarded_by]
+        total = 0.0
+        for t in targets:
+            thr = self.threat(battle, t)
+            if t.is_hero:  # controlled ally: never hurt them on purpose
+                total -= 30.0
+                continue
+            p = battle.hit_chance(hero, t, sk)
+            acc_m, crit_m = battle.attack_crit_acc_mods(hero, t, sk)
+            p = min(0.95, p + acc_m)
+            v = 0.0
+            hp = t.cur_hp
+            if sk.deals_damage:
+                lo, hi = battle.damage_range(hero, t, sk)
+                prot = 0.0 if sk.ignore_protection else battle.stat_prot(t, Ctx(battle, hero, sk))
+                lo, hi = lo * (1 - prot), hi * (1 - prot)
+                c = min(1.0, battle.crit_chance(hero, t, sk) + crit_m)
+                avg = (1 - c) * (lo + hi) / 2 + c * hi * 1.5
+                v += w["damage"] * p * min(avg, hp) * (0.25 if t.is_corpse else 1.0) * (0.6 + 0.4 * thr / 10)
+                # kill probability
+                if hi > 0:
+                    if lo >= hp:
+                        pk = 1.0
+                    elif hi >= hp:
+                        pk = (1 - c) * (hi - hp) / max(1e-6, hi - lo) + c
+                    elif hi * 1.5 >= hp:
+                        pk = c
+                    else:
+                        pk = 0.0
+                    if t.shared_pool is None:
+                        v += w["kill"] * p * pk * thr * (0.2 if t.is_corpse else 1.0)
+            for name in battle.skill_effects(hero, sk):
+                e = battle.gd.effects.get(name)
+                if not e or battle._is_attack_modifier(e):
+                    continue
+                if not battle._effect_condition(e, t):
+                    continue
+                tt = str(first(e, "target", "target"))
+                if tt == "target" and not t.is_corpse:
+                    ech = self.effect_chance(battle, hero, t, e, sk) * p
+                    if "stun" in e and not t.stunned:
+                        v += w["stun"] * ech * thr
+                    if "dotBleed" in e or "dotPoison" in e:
+                        tot = (_f(e, "dotBleed") + _f(e, "dotPoison")) * _f(e, "duration", 3)
+                        v += w["dot"] * ech * min(tot, hp)
+                    if "tag" in e and t.marked <= 0:
+                        v += w["mark"] * ech * (4 + self._mark_synergy(battle, hero))
+                    if any(k in e for k in ("combat_stat_buff", "buff_ids", "debuffenemy")):
+                        v += w["buff"] * ech * 0.25 * thr
+                    if "push" in e or "pull" in e:
+                        v += ech * 1.0
+                    if "unstealth" in e and t.stealth:
+                        v += ech * 3.0
+                elif tt in ("performer", "performer_group_other") and t is targets[0]:
+                    v += self._self_effect_value(battle, hero, e) * (p if first(e, "on_miss", False) is False else 1)
+            total += v
+        return total
+
+    def _mark_synergy(self, battle, hero) -> float:
+        s = 0.0
+        for h in battle.allies(hero):
+            for sk in h.skills:
+                for name in sk.effects:
+                    e = battle.gd.effects.get(name)
+                    if e and first(e, "keyStatus") == "tagged":
+                        s += 4.0
+        return s
+
+    def _self_effect_value(self, battle, hero, e) -> float:
+        v = 0.0
+        if "healstress" in e:
+            v += min(_f(e, "healstress"), hero.stress) * self.w["stress"]
+        if "heal" in e:
+            v += min(_f(e, "heal"), hero.max_hp - hero.hp) * 0.8
+        if any(k in e for k in ("combat_stat_buff", "buff_ids")) and _f(e, "chance", 1) > 0:
+            v += 1.5
+        if "riposte" in e and hero.riposte is None:
+            v += 4.0
+        return v
+
+    def _score_support(self, battle, hero, sk, target):
+        w = self.w
+        targets = battle.targets_for(hero, sk) if sk.target.aoe else [target if target is not None else hero]
+        enemies = [m for m in battle.enemies(hero, include_corpses=False)]
+        pressure = sum(self.threat(battle, m) for m in enemies) / 10.0
+        total = 0.0
+        for t in targets:
+            v = 0.0
+            if sk.heal is not None:
+                amt = (sk.heal[0] + sk.heal[1]) / 2 * (1 + hero.sum_buffs("hp_heal_percent"))
+                amt *= max(0.0, 1 + t.sum_buffs("hp_heal_received_percent"))
+                missing = t.max_hp - t.hp
+                eff = min(amt, missing)
+                urg = 1.0 + 2.0 * (1 - t.hp_ratio)
+                v += w["heal"] * eff * urg * (0.5 + 0.5 * min(2.0, pressure))
+                if t.deaths_door:
+                    v += w["heal"] * 30.0
+            for name in battle.skill_effects(hero, sk):
+                e = battle.gd.effects.get(name)
+                if not e:
+                    continue
+                tt = str(first(e, "target", "target"))
+                rec = hero if tt == "performer" else t
+                if tt == "performer" and t is not targets[0]:
+                    continue
+                if tt == "performer_group_other":
+                    continue
+                if "healstress" in e:
+                    hs = _f(e, "healstress")
+                    v += w["stress"] * min(hs, rec.stress) * (0.5 + rec.stress / 100.0)
+                if "heal" in e:
+                    v += w["heal"] * min(_f(e, "heal"), rec.max_hp - rec.hp) * (1 + (3 if rec.deaths_door else 0))
+                if "cure" in e or "cure_bleed" in e or "cure_poison" in e:
+                    v += sum(d[1] * d[2] for d in rec.dots if d[0] in ("bleed", "poison")) * 0.8
+                if "guard" in e:
+                    g = t if not first(e, "swap_source_and_target", False) else hero
+                    guarded = hero if g is t else t
+                    if guarded.guarded_by is None and g is not guarded:
+                        frag = 1 - guarded.hp_ratio + (0.5 if guarded.deaths_door else 0)
+                        v += w["buff"] * (3 + 12 * frag) * min(2.0, pressure)
+                if "riposte" in e and rec.riposte is None:
+                    v += w["buff"] * 3.0 * min(2.0, pressure)
+                if any(k in e for k in ("combat_stat_buff", "buff_ids", "buff_type")) and "riposte" not in e:
+                    dup = any(b.source == name for b in rec.buffs)
+                    if not dup:
+                        v += w["buff"] * 2.5 * min(2.0, pressure)
+                if "tag" in e and tt == "performer" and rec.marked <= 0:
+                    v += 1.0
+            total += v
+        return total
+
+    def _move_action(self, battle, hero):
+        """If none of our skills are usable from here, step toward a rank that has some."""
+        if hero.move_skill is None or hero.immobilized:
+            return None
+        allies = battle.sides[hero.side]
+        i = allies.index(hero)
+        back, fwd = hero.move_skill.move
+        best = None
+        for j in range(max(0, i - fwd), min(len(allies) - 1, i + back) + 1):
+            if j == i:
+                continue
+            rank = j + 1
+            n = sum(1 for s in hero.skills if s.is_attack and (not s.launch or rank in s.launch))
+            if n and (best is None or n > best[0]):
+                best = (n, j)
+        if best is None:
+            return None
+        cur = sum(1 for s in hero.skills if s.is_attack and (not s.launch or (i + 1) in s.launch))
+        if best[0] <= cur:
+            return None
+        return hero.move_skill, best[1]
+
+
+# --------------------------------------------------------------------------- #
+# Rule mini-language
+# --------------------------------------------------------------------------- #
+def _rule_vars(battle, hero):
+    allies = battle.allies(hero)
+    enemies = battle.enemies(hero, include_corpses=False)
+    heroes = [a for a in allies if a.is_hero]
+    return {
+        "round": battle.round,
+        "my_hp": hero.hp_ratio, "my_stress": hero.stress, "my_rank": battle.rank_of(hero),
+        "ally_min_hp": min((a.hp_ratio for a in heroes), default=1.0),
+        "allies_dd": sum(1 for a in heroes if a.deaths_door),
+        "allies_low": sum(1 for a in heroes if a.hp_ratio < 0.5),
+        "party_max_stress": max((a.stress for a in heroes), default=0.0),
+        "party_avg_stress": sum(a.stress for a in heroes) / max(1, len(heroes)),
+        "bleeding_allies": sum(1 for a in heroes if a.has_status("bleeding")),
+        "blighted_allies": sum(1 for a in heroes if a.has_status("poisoned")),
+        "enemies": len(enemies),
+        "corpses": sum(1 for m in battle.sides[1 - hero.side] if m.alive and m.is_corpse),
+        "boss_alive": any(m.is_boss for m in enemies),
+        "marked_enemies": sum(1 for m in enemies if m.marked > 0),
+        "stunned_enemies": sum(1 for m in enemies if m.stunned),
+        "captured_allies": sum(1 for h in battle.all_heroes if h.alive and h.captured),
+        "torch": battle.torch,
+        "has_riposte": hero.riposte is not None,
+        "is_guarding": hero.guarding is not None,
+        "uses": lambda sid: hero.skill_uses.get(sid, 0),
+        "enemy": lambda cls: any(m.base_class == cls or m.cls_id == cls for m in enemies),
+    }
+
+
+def _select(battle, hero, cands, sel, ai):
+    if not cands:
+        return None
+    if sel in ("", None, "best"):
+        return None  # let the utility AI pick among candidates
+    if sel == "self":
+        return hero if hero in cands else None
+    if sel in ("lowest_hp", "weakest"):
+        return min(cands, key=lambda c: (c.hp_ratio, c.cur_hp))
+    if sel == "lowest_hp_abs":
+        return min(cands, key=lambda c: c.cur_hp)
+    if sel == "highest_hp":
+        return max(cands, key=lambda c: c.cur_hp)
+    if sel in ("most_stressed", "highest_stress"):
+        return max(cands, key=lambda c: c.stress)
+    if sel == "boss":
+        b = [c for c in cands if c.is_boss]
+        return b[0] if b else None
+    if sel == "marked":
+        b = [c for c in cands if c.marked > 0]
+        return b[0] if b else None
+    if sel == "unmarked":
+        b = [c for c in cands if c.marked <= 0 and not c.is_corpse]
+        return max(b, key=lambda c: ai.threat(battle, c)) if b else None
+    if sel == "not_stunned":
+        b = [c for c in cands if not c.stunned and not c.is_corpse]
+        return max(b, key=lambda c: ai.threat(battle, c)) if b else None
+    if sel in ("highest_threat", "threat"):
+        b = [c for c in cands if not c.is_corpse] or cands
+        return max(b, key=lambda c: ai.threat(battle, c))
+    if sel == "random":
+        return battle.rng.choice(cands)
+    if sel == "deaths_door":
+        b = [c for c in cands if c.deaths_door]
+        return b[0] if b else None
+    if sel == "corpse":
+        b = [c for c in cands if c.is_corpse]
+        return b[0] if b else None
+    if sel == "captor":
+        b = [c for c in cands if c.prisoner is not None]
+        return b[0] if b else None
+    if sel.startswith("rank"):
+        r = int(sel[4:])
+        b = [c for c in cands if r in battle.ranks_of(c)]
+        return b[0] if b else None
+    if sel.startswith("class:"):
+        cls = sel[6:]
+        b = [c for c in cands if c.base_class == cls or c.cls_id == cls]
+        return b[0] if b else None
+    raise ValueError(f"Unknown target selector '{sel}'")
+
+
+def _compile_rule(text: str):
+    """Compile ``"skill [@selector] [if <python expr>]"`` into a callable."""
+    src = text.strip()
+    cond = None
+    head = src
+    if " if " in src:
+        head, cond = src.split(" if ", 1)
+    parts = head.split("@")
+    sid = parts[0].strip()
+    sel = parts[1].strip() if len(parts) > 1 else ""
+    code = compile(cond, f"<rule {text}>", "eval") if cond else None
+
+    def rule(battle, hero, ai):
+        if code is not None:
+            try:
+                if not eval(code, {"__builtins__": {"min": min, "max": max, "abs": abs, "len": len}},
+                            _rule_vars(battle, hero)):
+                    return None
+            except Exception as ex:
+                raise ValueError(f"Rule '{text}' failed: {ex}") from ex
+        if sid in ("pass", "skip"):
+            return (None, None)
+        if sid == "move":
+            return None
+        sk = next((s for s in hero.skills if s.id == sid), None)
+        if sk is None or not battle.can_use(hero, sk):
+            return None
+        cands = battle.targets_for(hero, sk)
+        if not cands:
+            return None
+        if sk.target.aoe or sk.target.side == "self":
+            return sk, cands[0]
+        t = _select(battle, hero, cands, sel, ai)
+        if t is None:
+            if sel not in ("", "best"):
+                return None
+            t = max(cands, key=lambda c: ai.score(battle, hero, sk, c))
+        return sk, t
+    return rule
