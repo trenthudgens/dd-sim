@@ -90,6 +90,15 @@ MISSIONS = {
                     lambda: [Fight(FIXED_FIGHTS["dd2_warlord"][0], "Warlord beacon"),
                              Fight(FIXED_FIGHTS["dd2_impaler"][0], "Impaler beacon"),
                              Fight(FIXED_FIGHTS["dd2_both"][0], "Warlord+Impaler beacon")]),
+    "dd2_beacons_patch": ("DD2 'Light the Way' - beacon fights with light patch-up between "
+                          "(food/bandages/stalling: +25% HP, -15 stress, death's door cleared)",
+                          lambda: [Fight(FIXED_FIGHTS["dd2_warlord"][0], "Warlord beacon"), Camp(0.25, 15.0),
+                                   Fight(FIXED_FIGHTS["dd2_impaler"][0], "Impaler beacon"), Camp(0.25, 15.0),
+                                   Fight(FIXED_FIGHTS["dd2_both"][0], "Warlord+Impaler beacon")]),
+    "dd2_beacons_rest": ("DD2 'Light the Way' - beacon fights with full recovery between (upper bound)",
+                         lambda: [Fight(FIXED_FIGHTS["dd2_warlord"][0], "Warlord beacon"), Camp(1.0, 200.0),
+                                  Fight(FIXED_FIGHTS["dd2_impaler"][0], "Impaler beacon"), Camp(1.0, 200.0),
+                                  Fight(FIXED_FIGHTS["dd2_both"][0], "Warlord+Impaler beacon")]),
     "dd3_mission": ("DD3 'Teleporter' - flesh fights, Templars, Mammoth Cyst",
                     lambda: _mash("dd_quest_3_mash", 2) + [Fight(FIXED_FIGHTS["dd3_warlord"][0], "Templar Warlord")]
                     + [Camp()] + _mash("dd_quest_3_mash", 1)
