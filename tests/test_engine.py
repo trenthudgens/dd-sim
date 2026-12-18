@@ -132,6 +132,16 @@ class EngineTests(unittest.TestCase):
         b.summon(nec, e)
         self.assertIsNot(b.sides[1][0], nec)
 
+    def test_dd_talisman_blocks_darkest_eye(self):
+        hs = [build_hero(self.gd, HeroSpec("crusader", trinkets=("dd_trinket",)), DEFAULT_LOADOUTS["crusader"])]
+        b = Battle(self.gd, hs, ["templar_ranged_mb_D"], random.Random(1), HeroAI())
+        cru, imp = b.sides[0][0], b.sides[1][0]
+        eye = next(s for s in imp.skills if s.id == "darkest_eye")
+        self.assertEqual(b.final_damage(30, imp, cru, eye), 0)
+        b.current_actor, b.current_skill = imp, eye
+        b.stress_damage(cru, 40, imp)
+        self.assertLessEqual(cru.stress, 40 * 0.2 + 1e-9)   # rules.json floors stress multipliers at 20%
+
     def test_deterministic(self):
         team = runner.parse_team("crusader,hellion,plague_doctor,vestal")
         a = runner.run_once(team, scenarios.get("prophet"), 42)

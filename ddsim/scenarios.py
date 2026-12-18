@@ -86,6 +86,10 @@ MISSIONS = {
                     + _mash("dd_quest_2_mash", 1) + [Camp()]
                     + [Fight(FIXED_FIGHTS["dd2_impaler"][0], "Impaler beacon")]
                     + _mash("dd_quest_2_mash", 1) + [Fight(FIXED_FIGHTS["dd2_both"][0], "Warlord+Impaler beacon")]),
+    "dd2_beacons": ("DD2 'Light the Way' - all three Templar beacon fights back to back, no camping",
+                    lambda: [Fight(FIXED_FIGHTS["dd2_warlord"][0], "Warlord beacon"),
+                             Fight(FIXED_FIGHTS["dd2_impaler"][0], "Impaler beacon"),
+                             Fight(FIXED_FIGHTS["dd2_both"][0], "Warlord+Impaler beacon")]),
     "dd3_mission": ("DD3 'Teleporter' - flesh fights, Templars, Mammoth Cyst",
                     lambda: _mash("dd_quest_3_mash", 2) + [Fight(FIXED_FIGHTS["dd3_warlord"][0], "Templar Warlord")]
                     + [Camp()] + _mash("dd_quest_3_mash", 1)

@@ -283,6 +283,8 @@ class Battle:
                 return 0
             raw *= 1.0 - prot
         raw *= 1.0 + target.sum_buffs("damage_received_percent", "", ctx)
+        if raw <= 0:
+            return 0
         return max(1, int(round(raw)))
 
     # ================================================================ setup
@@ -915,7 +917,8 @@ class Battle:
     def stress_damage(self, h: Combatant, amount: float, source):
         if not h.is_hero or not h.alive or amount <= 0:
             return
-        mult = 1.0 + h.sum_buffs("stress_dmg_received_percent", "", Ctx(self, source, None))
+        sk = self.current_skill if (source is not None and source is self.current_actor) else None
+        mult = 1.0 + h.sum_buffs("stress_dmg_received_percent", "", Ctx(self, source, sk))
         if source is not None and not source.is_hero:
             mult += self.dark("stress_damage_increase")
         amount *= max(float(self.rules.get("stress_dmg_buff_min", 0.2)), mult)

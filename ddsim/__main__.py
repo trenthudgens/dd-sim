@@ -110,6 +110,21 @@ def cmd_sweep(a):
               f"{s['avg_rounds']:7.1f}  {scen.title}", flush=True)
 
 
+def cmd_search(a):
+    from . import search
+    pool = None
+    if a.heroes:
+        from .hero_ai import HERO_ALIASES
+        pool = [HERO_ALIASES.get(h.strip(), h.strip()) for h in a.heroes.split(",")]
+    stages = tuple(int(x) for x in a.stages.split(","))
+    t = time.time()
+    res = search.search(a.scenario, pool, stages, (a.top, a.finalists), a.seed, a.workers, a.torch,
+                        a.max_rounds, log=lambda m: print(m, flush=True), talismans=a.talismans)
+    print()
+    print(search.format_results(res, scenarios.get(a.scenario)))
+    print(f"\n(search took {time.time() - t:.0f}s)")
+
+
 def cmd_list(a):
     gd = gamedata.load()
     what = a.what
@@ -189,6 +204,19 @@ def main(argv=None):
     p.add_argument("--scenarios", default="all")
     _common(p)
     p.set_defaults(fn=cmd_sweep)
+
+    p = sub.add_parser("search", help="find the best 4-hero parties for a scenario")
+    p.add_argument("--scenario", required=True)
+    p.add_argument("--heroes", help="limit the hero pool (comma list)")
+    p.add_argument("--stages", default="40,400,3000", help="runs per team in each stage")
+    p.add_argument("--top", type=int, default=60, help="parties kept after stage 1")
+    p.add_argument("--finalists", type=int, default=12)
+    p.add_argument("--talismans", type=int, default=0, help="give N Darkest Dungeon talismans (dd_trinket), e.g. 3 for DD2")
+    p.add_argument("--seed", type=int, default=11)
+    p.add_argument("--workers", type=int, default=None)
+    p.add_argument("--torch", type=float, default=None)
+    p.add_argument("--max-rounds", type=int, default=60)
+    p.set_defaults(fn=cmd_search)
 
     p = sub.add_parser("list", help="list scenarios, heroes, skills, monsters, trinkets")
     p.add_argument("what")
