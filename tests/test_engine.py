@@ -202,6 +202,14 @@ class EngineTests(unittest.TestCase):
         b.apply_effect("Stun 1", b.sides[1][0], maa, True, False, None, force=True)
         self.assertIsNone(maa.riposte)
 
+    def test_lookahead_k1_matches_utility(self):
+        base = runner.parse_team("crusader,hellion,plague_doctor,vestal")
+        la = runner.parse_team("@lookahead:k=1 crusader,hellion,plague_doctor,vestal")
+        for seed in (3, 7):
+            a = runner.run_once(base, scenarios.get("hag"), seed)
+            b = runner.run_once(la, scenarios.get("hag"), seed)
+            self.assertEqual((a["outcome"], a["rounds"]), (b["outcome"], b["rounds"]))
+
     def test_dd_talisman_blocks_darkest_eye(self):
         hs = [build_hero(self.gd, HeroSpec("crusader", trinkets=("dd_trinket",)), DEFAULT_LOADOUTS["crusader"])]
         b = Battle(self.gd, hs, ["templar_ranged_mb_D"], random.Random(1), HeroAI())

@@ -77,8 +77,13 @@ class LookaheadAI(HeroAI):
         out = [(sk, t) for _, sk, t in scored]
         mv = self._move_action(battle, hero)
         if mv is not None:
-            out.insert(min(len(out), self.k - 1), mv)
-        return out
+            # same rule as the utility AI: reposition first only when nothing scores >= 1;
+            # otherwise moving is just one more (low-priority) option for the rollouts
+            if not scored or scored[0][0] < 1.0:
+                out.insert(0, mv)
+            else:
+                out.append(mv)
+        return out or [(None, None)]
 
     # ------------------------------------------------------------------ evaluation
     def evaluate(self, b, outcome: str) -> float:
