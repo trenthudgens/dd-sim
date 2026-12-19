@@ -26,6 +26,9 @@ def game_dir() -> str:
 # --------------------------------------------------------------------------- #
 @dataclass(frozen=True)
 class TargetSpec:
+    def __deepcopy__(self, memo):   # static game data: share, don't copy
+        return self
+
     side: str            # "enemy", "ally" or "self"
     ranks: frozenset     # 1-based ranks that may be targeted
     aoe: bool = False
@@ -58,6 +61,9 @@ def parse_ranks(raw) -> frozenset:
 
 @dataclass
 class SkillDef:
+    def __deepcopy__(self, memo):   # static game data: share, don't copy
+        return self
+
     id: str
     level: int
     type: str
@@ -154,6 +160,9 @@ def make_skill(attrs: dict, is_hero: bool, move_skill: bool = False) -> SkillDef
 # --------------------------------------------------------------------------- #
 @dataclass
 class HeroClass:
+    def __deepcopy__(self, memo):   # static game data: share, don't copy
+        return self
+
     id: str
     resistances: dict
     weapons: list
@@ -176,6 +185,9 @@ class HeroClass:
 
 @dataclass
 class MonsterClass:
+    def __deepcopy__(self, memo):   # static game data: share, don't copy
+        return self
+
     id: str
     base_class: str
     size: int
@@ -286,6 +298,9 @@ def _load_mash(path: str) -> dict:
 # --------------------------------------------------------------------------- #
 @dataclass
 class GameData:
+    def __deepcopy__(self, memo):   # static game data: share, don't copy
+        return self
+
     heroes: dict
     monsters: dict
     effects: dict

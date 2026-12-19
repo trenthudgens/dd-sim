@@ -7,6 +7,8 @@ approximations made where the game logic lives in the executable.
 """
 from __future__ import annotations
 
+import copy
+
 import random
 
 from . import monster_ai
@@ -49,6 +51,9 @@ class BattleOver(Exception):
 
 
 class EffMeta:
+    def __deepcopy__(self, memo):
+        return self
+
     """Pre-digested view of an effect's raw attributes (hot-path lookups)."""
     __slots__ = ("e", "name", "target", "on_hit", "on_miss", "chance", "apply_once", "is_mod",
                  "kind", "monster_type", "key_status", "on_death", "crit_noroll", "virtue_block",
@@ -339,37 +344,76 @@ class Battle:
         outcome = "timeout"
         try:
             self._check_end()
-            while self.round < self.max_rounds:
-                self.round += 1
-                self._round_start()
-                order = []
-                for c in self.sides[0] + self.sides[1]:
-                    if not c.alive or c.is_corpse:
-                        continue
-                    n = 1 if c.is_hero else c.turns_per_round
-                    for t in range(n):
-                        # wiki: SPD + 1d8; ties go to heroes, then to the lower rank
-                        order.append([self.stat_spd(c) + self.rng.randint(1, int(self.rules.get("initiative_base", 8))),
-                                      0 if c.is_hero else 1, self.rank_of(c), self.rng.random(), c, t])
-                order.sort(key=lambda x: (-x[0], x[1], x[2], x[3]))
-                self.turn_order = order
-                while order:
-                    *_, c, t = order.pop(0)
-                    if c.alive and not c.is_corpse and not getattr(c, "_removed", False):
-                        self.take_turn(c, t)
-                        self._check_end()
-                        self._captor_ticks()
-                        self._check_end()
-                        if order:   # post-turn bonus actions mid-round (round-finish ones run in _round_end)
-                            for m in list(self.sides[1]):
-                                if m.alive and not m.is_corpse and not m.is_hero:
-                                    monster_ai.bonus_turns(self, m, "is_round_in_progress")
-                            self._check_end()
-                self._round_end()
-                self._check_end()
+            self._play_rounds(self.max_rounds)
         except BattleOver as e:
             outcome = str(e)
         return self.result(outcome)
+
+    def _play_rounds(self, last_round: int):
+        while self.round < last_round:
+            self.round += 1
+            self._round_start()
+            order = []
+            for c in self.sides[0] + self.sides[1]:
+                if not c.alive or c.is_corpse:
+                    continue
+                n = 1 if c.is_hero else c.turns_per_round
+                for t in range(n):
+                    # wiki: SPD + 1d8; ties go to heroes, then to the lower rank
+                    order.append([self.stat_spd(c) + self.rng.randint(1, int(self.rules.get("initiative_base", 8))),
+                                  0 if c.is_hero else 1, self.rank_of(c), self.rng.random(), c, t])
+            order.sort(key=lambda x: (-x[0], x[1], x[2], x[3]))
+            self.turn_order = order
+            self._play_order()
+            self._round_end()
+            self._check_end()
+
+    def _play_order(self):
+        order = self.turn_order
+        while order:
+            *_, c, t = order.pop(0)
+            if c.alive and not c.is_corpse and not getattr(c, "_removed", False):
+                self.take_turn(c, t)
+                self._after_turn()
+
+    def _after_turn(self):
+        self._check_end()
+        self._captor_ticks()
+        self._check_end()
+        if self.turn_order:   # post-turn bonus actions mid-round (round-finish ones run in _round_end)
+            for m in list(self.sides[1]):
+                if m.alive and not m.is_corpse and not m.is_hero:
+                    monster_ai.bonus_turns(self, m, "is_round_in_progress")
+            self._check_end()
+
+    # ---------------------------------------------------------------- lookahead support
+    def clone(self, hero_ai, rng) -> "Battle":
+        """Independent copy of the battle (static game data shared) for lookahead rollouts."""
+        memo = {id(self.gd): self.gd, id(self.rules): self.rules, id(self.hero_ai): hero_ai,
+                id(self._meta_cache): self._meta_cache, id(self._skill_meta_cache): self._skill_meta_cache,
+                id(self.rng): rng, id(self.lines): []}
+        b = copy.deepcopy(self, memo)
+        b.logging = False
+        return b
+
+    def resume_after_choice(self, hero: Combatant, skill, target, horizon_rounds: int) -> str:
+        """Finish `hero`'s current turn with the given action, then play on until the end of
+        the round plus `horizon_rounds` more. Returns 'win'/'loss'/'escaped'/'ongoing'."""
+        try:
+            if skill is None:
+                self.stress_damage(hero, float(self.rules.get("passed_turn_stress_dmg", 5)), None)
+            else:
+                self.perform(hero, skill, target)
+            if hero.alive:
+                self._end_turn(hero)
+            self._after_turn()
+            self._play_order()
+            self._round_end()
+            self._check_end()
+            self._play_rounds(min(self.max_rounds, self.round + horizon_rounds))
+        except BattleOver as e:
+            return str(e)
+        return "ongoing"
 
     def _check_end(self):
         if not any(h.alive and not getattr(h, "_removed", False) for h in self.sides[0]) and \

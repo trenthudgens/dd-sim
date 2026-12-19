@@ -24,10 +24,26 @@ class Team:
     rules: dict = field(default_factory=dict)
     weights: dict = field(default_factory=dict)
     name: str = ""
+    ai: str = ""            # "" / "utility" or "lookahead[:k=4,n=6,h=2]"
 
     def label(self) -> str:
-        return self.name or " / ".join(
+        base = self.name or " / ".join(
             (h.name or h.cls) + (f"[{','.join(h.skills)}]" if h.skills else "") for h in self.heroes)
+        return base + (f"  [{self.ai}]" if self.ai and self.ai != "utility" else "")
+
+
+def make_ai(spec: str, rules=None, weights=None, seed: int = 0):
+    """Build the hero AI named by `spec`: "utility" (default) or "lookahead[:k=..,n=..,h=..]"."""
+    spec = (spec or "utility").strip()
+    name, _, opts = spec.partition(":")
+    if name in ("", "utility", "greedy"):
+        return HeroAI(rules, weights)
+    if name in ("lookahead", "mc", "rollout"):
+        from .lookahead import LookaheadAI
+        kw = dict(kv.split("=", 1) for kv in opts.split(",") if "=" in kv)
+        return LookaheadAI(rules, weights, candidates=int(kw.get("k", 4)), rollouts=int(kw.get("n", 6)),
+                           horizon=int(kw.get("h", 2)), seed=seed)
+    raise ValueError(f"unknown AI '{spec}' (use utility or lookahead[:k=4,n=6,h=2])")
 
 
 def parse_team(text: str) -> Team:
@@ -38,10 +54,14 @@ def parse_team(text: str) -> Team:
     """
     if text.endswith(".json") and os.path.exists(text):
         return load_team_file(text)
+    ai = ""
+    text = text.strip()
+    if text.startswith("@"):                  # "@lookahead:k=3 crusader,hellion,..." picks the AI
+        ai, _, text = text[1:].partition(" ")
     heroes = []
     for part in _split_top(text):
         heroes.append(_parse_hero(part.strip()))
-    return Team(heroes)
+    return Team(heroes, ai=ai)
 
 
 def _split_top(s: str):
@@ -133,7 +153,7 @@ def run_once(team: Team, scenario: scenarios.Scenario, seed: int, log: bool = Fa
     rng = random.Random(seed)
     specs = _unique_names(team.heroes)
     heroes = [build_hero(gd, s, DEFAULT_LOADOUTS.get(s.cls, ())) for s in specs]
-    ai = HeroAI(team.rules, team.weights)
+    ai = make_ai(team.ai, team.rules, team.weights, seed)
     fights = []
     outcome = "win"
     lines = []

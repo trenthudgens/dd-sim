@@ -25,10 +25,18 @@ def _common(p):
     p.add_argument("--workers", type=int, default=None, help="parallel processes (default: CPU count, max 8)")
     p.add_argument("--torch", type=float, default=None, help="override torch level 0-100")
     p.add_argument("--max-rounds", type=int, default=60)
+    p.add_argument("--ai", default=None, help="hero AI: utility (default) or lookahead[:k=4,n=6,h=2]")
+
+
+def _team(a, text):
+    t = runner.parse_team(text)
+    if getattr(a, "ai", None) and not t.ai:
+        t.ai = a.ai
+    return t
 
 
 def cmd_run(a):
-    team = runner.parse_team(a.team)
+    team = _team(a, a.team)
     scen = scenarios.get(a.scenario)
     t = time.time()
     res = runner.simulate(team, a.scenario, a.runs, a.seed, a.workers, a.torch, a.max_rounds)
@@ -40,7 +48,7 @@ def cmd_run(a):
 
 
 def cmd_log(a):
-    team = runner.parse_team(a.team)
+    team = _team(a, a.team)
     scen = scenarios.get(a.scenario)
     r = runner.run_once(team, scen, a.seed, log=True, torch=a.torch, max_rounds=a.max_rounds)
     print("\n".join(r["log"]))
@@ -52,7 +60,7 @@ def cmd_log(a):
 
 
 def cmd_replays(a):
-    team = runner.parse_team(a.team)
+    team = _team(a, a.team)
     scen = scenarios.get(a.scenario)
     res = runner.simulate(team, a.scenario, a.runs, a.seed, a.workers, a.torch, a.max_rounds)
     s = runner.summarize(res)
@@ -78,7 +86,7 @@ def cmd_compare(a):
     scen = scenarios.get(a.scenario)
     rows = []
     for tt in teams:
-        team = runner.parse_team(tt)
+        team = _team(a, tt)
         s = runner.summarize(runner.simulate(team, a.scenario, a.runs, a.seed, a.workers, a.torch, a.max_rounds))
         lo, hi = runner.wilson(s["win_rate"], s["runs"])
         rows.append((s["win_rate"], team.label(), s, lo, hi))
@@ -98,7 +106,7 @@ def cmd_compare(a):
 
 
 def cmd_sweep(a):
-    team = runner.parse_team(a.team)
+    team = _team(a, a.team)
     keys = [k.strip() for k in a.scenarios.split(",")] if a.scenarios != "all" else \
         [k for k, _ in scenarios.all_keys()]
     print(f"Team: {team.label()}   ({a.runs} runs each)\n")
@@ -183,6 +191,7 @@ def main(argv=None):
     p.add_argument("--seed", type=int, default=1)
     p.add_argument("--torch", type=float, default=None)
     p.add_argument("--max-rounds", type=int, default=60)
+    p.add_argument("--ai", default=None, help="hero AI: utility (default) or lookahead[:k=4,n=6,h=2]")
     p.set_defaults(fn=cmd_log)
 
     p = sub.add_parser("replays", help="summary plus full logs of a typical win, typical loss and worst run")
@@ -216,6 +225,7 @@ def main(argv=None):
     p.add_argument("--workers", type=int, default=None)
     p.add_argument("--torch", type=float, default=None)
     p.add_argument("--max-rounds", type=int, default=60)
+    p.add_argument("--ai", default=None, help="hero AI: utility (default) or lookahead[:k=4,n=6,h=2]")
     p.set_defaults(fn=cmd_search)
 
     p = sub.add_parser("list", help="list scenarios, heroes, skills, monsters, trinkets")
