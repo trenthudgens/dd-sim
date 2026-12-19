@@ -32,8 +32,12 @@ valuation, trigger-aware threat (Pounder fuseman, Swine Prince/Wilbur), team sea
 (`search`), DD talismans, wiki-audited combat rules, lookahead AI.
 
 Open items / next steps:
-1. Lookahead vs utility AI comparison (paired seeds, 8 bosses) — result pending when this
-   file was written; tune `LookaheadAI.evaluate` weights based on it.
+1. Lookahead AI needs re-evaluation. A first 8-boss comparison (crusader/hellion/pd/vestal,
+   n=120, seed 21) was invalid: a bug put reposition moves first in the candidate list
+   (fixed in 435f95f; `lookahead:k=1` now plays identically to utility, covered by a test).
+   Rerun: `compare --teams <file with "crusader,..." and "@lookahead crusader,...">` per boss.
+   If lookahead still loses: likely rollout noise (best-of-4 from 6 rollouts) or evaluation
+   weights -> keep the greedy choice unless a candidate is clearly better, raise n, try h=3.
 2. Bug: max-HP debuffs don't clamp current HP (a hero can show 61/55).
 3. Champion Brigand Pounder win rates look far too low (~0-13%); Pounder summon/fuse timing is
    ambiguous on the wiki — needs checking against real play.
