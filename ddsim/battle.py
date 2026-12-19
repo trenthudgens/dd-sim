@@ -121,12 +121,18 @@ class Battle:
         self._skill_meta_cache = _GLOBAL_SKILL_META.setdefault(id(gd), {})
         self.current_skill = None
         self.last_skill_id = None       # last skill used by anyone (for 'last_skill' bonus turns)
+        self._effect_crit = False
         self.rank_targets = {0: set(), 1: set()}   # ranks marked for delayed attacks (Prophet, Sapper)
         self.last_damaged = []          # combatants damaged by the most recent action
         self._dot_src = None
         self._stress_src = None
         self._setup_monsters(self.sides[1])
         self.set_torch(self.torch)
+        if surprise == "party" or (surprise is None and any(
+                m.mclass and first(m.mclass.get("battle_modifier") or {}, "always_surprise", False) is True
+                for m in self.sides[1])):
+            self.rng.shuffle(self.sides[0])     # wiki: a surprised party's formation is shuffled
+            self.log("The party is SURPRISED - formation shuffled")
 
     # ================================================================ utils
     def log(self, msg: str):
@@ -194,7 +200,7 @@ class Battle:
         v = c.base["prot"] + c.sum_buffs("combat_stat_add", "protection_rating", ctx)
         if c.base["prot"] >= 1.0:
             return 1.0          # data uses PROT 1.0 for invulnerable objects
-        return max(0.0, min(0.95, v))
+        return max(0.0, min(0.80, v))   # wiki: PROT caps at 80%
 
     def stat_spd(self, c):
         return c.base["spd"] + c.sum_buffs("combat_stat_add", "speed_rating")
@@ -207,15 +213,18 @@ class Battle:
     def resist(self, c, kind, ctx=None):
         return c.resist.get(kind, 0.0) + c.sum_buffs("resistance", kind, ctx)
 
-    def hit_chance(self, actor, target, skill) -> float:
+    def hit_chance(self, actor, target, skill, extra_acc: float = 0.0) -> float:
+        """Wiki: displayed chance = ACC - DODGE, capped at 95%; a hidden +5 is added after, so a
+        displayed 95% always hits; every skill has at least 5%; +4 ACC per consecutive miss after
+        the first."""
         if not skill.can_miss or target.is_corpse or getattr(target, "cannot_be_missed", False):
             return 1.0
         ctx_a = Ctx(self, target, skill)
         ctx_t = Ctx(self, actor, skill)
-        p = skill.atk + self.stat_acc(actor, ctx_a) - self.stat_def(target, ctx_t)
-        hi = float(self.rules.get("cutoffAlwaysHit", 0.95))
-        lo = float(self.rules.get("cutoffAlwaysMiss", 0.0))
-        return max(lo, min(hi, p))
+        p = skill.atk + self.stat_acc(actor, ctx_a) - self.stat_def(target, ctx_t) + extra_acc
+        p += float(self.rules.get("consecutive_miss_reduction_acc_buff", 0.04)) * max(0, getattr(actor, "miss_streak", 0) - 1)
+        p = min(float(self.rules.get("cutoffAlwaysHit", 0.95)), p) + 0.05
+        return max(0.05, min(1.0, p))
 
     def crit_chance(self, actor, target, skill) -> float:
         if not skill.is_crit_valid:
@@ -339,14 +348,17 @@ class Battle:
                         continue
                     n = 1 if c.is_hero else c.turns_per_round
                     for t in range(n):
-                        order.append([self.stat_spd(c) + self.rng.randint(0, int(self.rules.get("initiative_base", 8))),
-                                      self.rng.random(), c, t])
-                order.sort(key=lambda x: (-x[0], x[1]))
+                        # wiki: SPD + 1d8; ties go to heroes, then to the lower rank
+                        order.append([self.stat_spd(c) + self.rng.randint(1, int(self.rules.get("initiative_base", 8))),
+                                      0 if c.is_hero else 1, self.rank_of(c), self.rng.random(), c, t])
+                order.sort(key=lambda x: (-x[0], x[1], x[2], x[3]))
                 self.turn_order = order
                 while order:
-                    _, _, c, t = order.pop(0)
+                    *_, c, t = order.pop(0)
                     if c.alive and not c.is_corpse and not getattr(c, "_removed", False):
                         self.take_turn(c, t)
+                        self._check_end()
+                        self._captor_ticks()
                         self._check_end()
                         if order:   # post-turn bonus actions mid-round (round-finish ones run in _round_end)
                             for m in list(self.sides[1]):
@@ -401,10 +413,13 @@ class Battle:
                 monster_ai.bonus_turns(self, m, "is_round_start")
         self._check_end()
 
-    def _round_end(self):
+    def _captor_ticks(self):
+        """Wiki: captors (Hag's pot, Drowned anchor) tick on every action by either side."""
         for m in list(self.sides[1]):
             if m.alive and m.prisoner is not None:
                 self._captor_tick(m)
+
+    def _round_end(self):
         for m in list(self.sides[1]):
             if m.alive and not m.is_corpse and not m.is_hero:
                 monster_ai.bonus_turns(self, m, "is_round_finish")
@@ -457,6 +472,7 @@ class Battle:
                 m.max_hp_base = new.max_hp_base
                 m.hp = new.max_hp_base
         m.life_time = new.life_time
+        m.rounds_alive = 0          # corpses etc. count their lifetime from now
         for sp in m.mclass.get_all("spawn"):
             for ename in sp.get("effects", []):
                 self.apply_effect(str(ename), m, m, True, False, None)
@@ -499,7 +515,9 @@ class Battle:
             return
         # --- choose and perform
         if c.is_hero and not c.controlled:
-            handled = self._act_out(c)
+            # wiki: an afflicted hero can't act out on two turns in a row
+            handled = False if getattr(c, "_acted_out", False) else self._act_out(c)
+            c._acted_out = handled
             if not c.alive or c.side != 0 or getattr(c, "_removed", False):
                 return
             if not handled:
@@ -833,9 +851,10 @@ class Battle:
             if not tgt.alive:
                 continue
             acc_m, crit_m = self.attack_crit_acc_mods(actor, tgt, skill)
-            p_hit = min(float(self.rules.get("cutoffAlwaysHit", 0.95)) if skill.can_miss and not tgt.is_corpse else 1.0,
-                        self.hit_chance(actor, tgt, skill) + acc_m)
+            p_hit = self.hit_chance(actor, tgt, skill, acc_m)
             hit = self.rng.random() < p_hit
+            if skill.can_miss and not tgt.is_corpse:
+                actor.miss_streak = 0 if hit else getattr(actor, "miss_streak", 0) + 1
             crit = False
             if hit and skill.deals_damage:
                 crit = self.rng.random() < self.crit_chance(actor, tgt, skill) + crit_m
@@ -850,6 +869,8 @@ class Battle:
                     self.apply_damage(actor, tgt, dmg, crit=crit)
                 else:
                     self.log(f"  hit {tgt.name}")
+                if crit and tgt.is_hero and tgt.controlled and tgt.alive and actor.is_hero:
+                    self.release_control(tgt)      # wiki: critting a charmed hero snaps them out
                 if crit:
                     if actor.is_hero:
                         hero_crit = True
@@ -865,7 +886,7 @@ class Battle:
                 for ally in self.allies(tgt, include_self=False):
                     self._comment(ally, "comment_ally_hit")
             if tgt.riposte is not None and tgt.alive and tgt.side != actor.side and not tgt.stunned \
-                    and skill.can_be_riposted:
+                    and skill.can_be_riposted and skill.deals_damage:
                 riposters.append((tgt, hit))
         if hero_crit and actor.alive:
             self._hero_crit_relief(actor)
@@ -890,7 +911,7 @@ class Battle:
             return
         rp = r.riposte
         self.log(f"{r.name} ripostes {attacker.name}")
-        p = min(0.95, self.hit_chance(r, attacker, sk) + rp.get("acc", 0.0))
+        p = self.hit_chance(r, attacker, sk, rp.get("acc", 0.0))
         if self.rng.random() < p:
             crit = self.rng.random() < self.crit_chance(r, attacker, sk) + rp.get("crit", 0.0)
             lo, hi = self.damage_range(r, attacker, sk, (rp.get("dmg_lo", 0.0), rp.get("dmg_hi", 0.0)))
@@ -959,10 +980,21 @@ class Battle:
             self._stress_src = self._src(self.current_actor, self.current_skill)
         elif self.current_actor is not None and self.current_actor.is_hero:
             self._stress_src = (self.current_actor.cls_id, "affliction act-out")
+        crossed = (before < 100 <= h.stress) or h.stress >= 200
         if before < 100 <= h.stress and h.affliction is None and h.virtue is None:
             self._resolve_check(h)
         if h.stress >= 200:
-            self._heart_attack(h)
+            if h.virtue:   # wiki: a virtuous hero loses the virtue and resets to 0 instead
+                self.log(f"{h.name} loses {h.virtue.upper()} (stress reset)")
+                self._clear_trait(h)
+                h.stress = 0.0
+            else:
+                self._heart_attack(h)
+        # Drowned anchor: wiki says the hero is released at 100 or 200 stress
+        if crossed and h.alive and h.captured_by is not None and h.captured_by.mclass:
+            cf = h.captured_by.mclass.get("captor_full")
+            if cf and first(cf, "release_on_prisoner_affliction", False):
+                self.release_prisoner(h.captured_by)
 
     def stress_heal(self, h: Combatant, amount: float, source):
         if not h.is_hero or not h.alive or amount <= 0:
@@ -991,11 +1023,6 @@ class Battle:
             self.log(f"{h.name} is {tid.upper()}")
             for a in self.allies(h, include_self=False):
                 pass
-            # Drowned crew releases prisoners on affliction
-            if h.captured_by is not None and h.captured_by.mclass:
-                cf = h.captured_by.mclass.get("captor_full")
-                if cf and first(cf, "release_on_prisoner_affliction", False):
-                    self.release_prisoner(h.captured_by)
         for bid in traits[tid].get("buff_ids", []):
             bdef = self.gd.buffs.get(bid)
             if bdef:
@@ -1056,7 +1083,7 @@ class Battle:
             return
         if tgt.is_hero:
             if tgt.deaths_door:
-                if self.rng.random() >= self.resist(tgt, "death_blow"):
+                if self.rng.random() >= min(0.87, self.resist(tgt, "death_blow")):   # wiki cap 87%
                     self.log(f"  {tgt.name} receives a DEATHBLOW")
                     if actor is not None and dot is None:
                         sk = self.current_skill.id if self.current_skill is not None else "?"
@@ -1267,7 +1294,7 @@ class Battle:
         if getattr(hero, "_removed", False):
             hero._removed = False
             if hero.alive:
-                self.sides[0].append(hero)
+                self.sides[0].insert(0, hero)     # wiki: freed from the pot into rank 1
         if cf:
             for ename in cf.get("release_effects", []):
                 self.apply_effect(str(ename), captor, hero, True, False, None, force=True)
@@ -1411,6 +1438,7 @@ class Battle:
             if name in self._apply_once_keys:
                 return
             self._apply_once_keys.add(name)
+        self._effect_crit = crit
         tt = m.target
         if tt == "performer":
             recips = [actor]
@@ -1471,13 +1499,15 @@ class Battle:
         if "stun" in e and r.alive:
             r.stunned = True
             self._unguard_all(r) if r.guarding is not None else None
+            r.riposte = None            # wiki: stun cancels guard and riposte
             self.log(f"  {r.name} STUNNED")
         if "unstun" in e:
             r.stunned = False
+        xdur = 2 if self._effect_crit else 0       # wiki: crits add 2 turns to bleed/blight
         if "dotBleed" in e:
-            r.dots.append(["bleed", _f(e, "dotBleed"), int(first(e, "duration", 3)), self._src(actor, skill)])
+            r.dots.append(["bleed", _f(e, "dotBleed"), int(first(e, "duration", 3)) + xdur, self._src(actor, skill)])
         if "dotPoison" in e:
-            r.dots.append(["poison", _f(e, "dotPoison"), int(first(e, "duration", 3)), self._src(actor, skill)])
+            r.dots.append(["poison", _f(e, "dotPoison"), int(first(e, "duration", 3)) + xdur, self._src(actor, skill)])
         if "dotStress" in e and r.is_hero:
             r.dots.append(["stress", _f(e, "dotStress"), int(first(e, "duration", 3)), self._src(actor, skill)])
         if "stress" in e:

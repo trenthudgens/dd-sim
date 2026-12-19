@@ -268,9 +268,8 @@ class HeroAI:
             if t.is_hero:  # controlled ally: never hurt them on purpose
                 total -= 30.0
                 continue
-            p = battle.hit_chance(hero, t, sk)
             acc_m, crit_m = battle.attack_crit_acc_mods(hero, t, sk)
-            p = min(0.95, p + acc_m)
+            p = battle.hit_chance(hero, t, sk, acc_m)
             v = 0.0
             hp = t.cur_hp
             turns = max(1, t.turns_per_round)
@@ -411,7 +410,7 @@ class HeroAI:
         trig = _f(e, "riposte_on_hit_chance_add", 1.0)
         v = 0.0
         for m, n in self._incoming(battle, hero)["attackers"]:
-            p = min(0.95, battle.hit_chance(hero, m, rs) + acc)
+            p = battle.hit_chance(hero, m, rs, acc)
             lo, hi = battle.damage_range(hero, m, rs, (dlo, dhi))
             prot = battle.stat_prot(m, Ctx(battle, hero, rs))
             c = min(1.0, battle.crit_chance(hero, m, rs) + crit_add)

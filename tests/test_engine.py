@@ -160,6 +160,48 @@ class EngineTests(unittest.TestCase):
         e = self.gd.effects["MAA Riposte 5"]
         self.assertGreater(HeroAI()._riposte_value(b, maa, e), 3.0)
 
+    def test_wiki_hit_formula(self):
+        b = self.make()
+        cru, nec = b.sides[0][0], b.sides[1][0]
+        sk = next(s for s in cru.skills if s.can_miss)
+        base = b.hit_chance(cru, nec, sk)
+        self.assertEqual(b.hit_chance(cru, nec, sk, 5.0), 1.0)        # displayed >= 95% always hits
+        self.assertAlmostEqual(b.hit_chance(cru, nec, sk, -5.0), 0.05)  # floor 5%
+        cru.miss_streak = 3                                            # +4 per miss after the first
+        self.assertAlmostEqual(b.hit_chance(cru, nec, sk), min(1.0, base + 0.08))
+
+    def test_prot_cap(self):
+        b = self.make()
+        from ddsim.combatant import Buff
+        nec = b.sides[1][0]
+        nec.add_buff(Buff("combat_stat_add", "protection_rating", 0.9, duration=3, source="t"))
+        self.assertAlmostEqual(b.stat_prot(nec, None), 0.80)
+
+    def test_virtue_at_200_resets(self):
+        b = self.make()
+        h = b.sides[0][0]
+        h.virtue, h.stress = "courageous", 190.0
+        b.stress_damage(h, 20, None)
+        self.assertIsNone(h.virtue)
+        self.assertEqual(h.stress, 0.0)
+        self.assertFalse(h.deaths_door)
+
+    def test_corpse_lifetime_counts_from_death(self):
+        b = self.make(monsters=("skeleton_spear_C", "necromancer_C"))
+        sk = b.sides[1][0]
+        sk.rounds_alive = 10
+        b.apply_damage(b.sides[0][0], sk, 999)
+        self.assertTrue(sk.is_corpse)
+        self.assertEqual(sk.rounds_alive, 0)
+
+    def test_stun_clears_riposte(self):
+        b = self.make(heroes=("man_at_arms", "highwayman", "houndmaster", "vestal"))
+        maa = b.sides[0][0]
+        b.apply_effect("MAA Riposte 5", maa, maa, True, False, None)
+        self.assertIsNotNone(maa.riposte)
+        b.apply_effect("Stun 1", b.sides[1][0], maa, True, False, None, force=True)
+        self.assertIsNone(maa.riposte)
+
     def test_dd_talisman_blocks_darkest_eye(self):
         hs = [build_hero(self.gd, HeroSpec("crusader", trinkets=("dd_trinket",)), DEFAULT_LOADOUTS["crusader"])]
         b = Battle(self.gd, hs, ["templar_ranged_mb_D"], random.Random(1), HeroAI())

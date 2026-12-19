@@ -124,24 +124,35 @@ cooldowns, and bonus initiative actions (round start/end, on death).
 
 ## Mechanics modelled
 
-Initiative (SPD + 0-8, multi-turn monsters, 0-turn objects), hit (clamped to 95%), crits (150%
-max damage, stress relief/damage per `rules.json`), PROT (1.0 = invulnerable), damage-received
-buffs, conditional damage (Unholy/Beast/Marked killers), bleed/blight/stress DoTs, stun with
-stun-recovery resist, marks, guard, riposte, stealth, push/pull/shuffle/immobilize, summons
-(front ranks unless specified), corpses (none on crit/DoT kills where the data says so), life
-links, shared health (Formless Flesh), shape-shifting, captors (Hag's cauldron, Drowned
-anchor), control (Siren), class transformations (DD4 phases), companions, death damage,
-death's door (deathblow resist, DD/mortality debuffs), stress (resolve checks → afflictions
-or virtues with their acting-out tables and refusals, heart attacks), torch/darkness modifiers,
-trinkets (as buffs, with their conditions).
+Initiative (SPD + 1d8; ties go to heroes, then lower rank; multi-turn monsters, 0-turn
+objects), hit chance per the wiki (ACC - DODGE capped at 95%, hidden +5, 5% floor, +4 per
+consecutive miss after the first; unmissable objects), crits (150% max damage, +20% effect
+chance, +2 turns on bleed/blight, stress relief/damage per `rules.json`), PROT (80% cap; 1.0 =
+invulnerable), damage-received buffs, conditional damage (Unholy/Beast/Marked killers),
+bleed/blight/stress DoTs, stun (cancels guard and riposte) with stun-recovery resist, marks,
+guard, riposte (damaging attacks only, not on non-ripostable skills), stealth,
+push/pull/shuffle/immobilize, summons (front ranks unless specified), corpses (none on crit/DoT
+kills where the data says so; lifetime counted from death), life links, shared health
+(Formless Flesh), shape-shifting, captors (Hag's cauldron and Drowned anchor tick on every
+action; anchor releases at 100/200 stress; freed pot prisoners return to rank 1), control
+(Siren; a crit on a charmed hero frees them), rank-targeted attacks (Prophet, Sapper), class
+transformations (DD4 phases), companions, death damage, mid-round bonus turns (Pounder's cannon
+after Light Fuse, Swine Prince when Wilbur is hit), monster torch locks (Shambler = darkness),
+forced surprise (Shambler shuffles the party), death's door (deathblow resist capped at 87%,
+DD/mortality debuffs), stress (resolve checks -> afflictions or virtues with their act-out
+tables and refusals, no act-outs on consecutive turns, heart attacks; a virtuous hero at 200
+resets to 0 instead), torch/darkness modifiers, trinkets (as buffs, with their conditions).
 
 ### Approximations (game logic that lives in the executable, not the data)
 
 * Heart attack sets stress to 170; virtue sets stress to 45 (`rules.json`).
 * Effects with no duration last 3 turns; durations count down at the end of the owner's turn.
-* Released Hag prisoners rejoin at the back of the party.
-* Affliction "attack friendly" damage is approximated.
-* Disease, loot, retreat and stall penalties aren't modelled.
+* Affliction "attack friendly" damage is approximated (the wiki says 10% max HP for self-hits).
+* Random surprise (10%/10% base, light-modified) isn't rolled; only monsters that always
+  surprise do it. AoE attacks never redirect to a guard.
+* Disease, loot, retreat, stall penalties and New Game+ scaling aren't modelled.
+* Heart of Darkness "Come Unto Your Maker" picks its victim per the monster brain; in the
+  game the player chooses.
 * DLC (Crimson Court, Color of Madness, Shieldbreaker, Flagellant/Musketeer) isn't supported yet.
 
 ## Tests
