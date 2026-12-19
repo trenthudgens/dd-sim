@@ -230,8 +230,10 @@ def choose_target(battle, m, sk, brain=None):
             continue
         t = d.get("type")
         sel = None
-        if t in ("random_target", "next_initiative_target", "rank_target"):
+        if t in ("random_target", "next_initiative_target"):
             sel = pool
+        elif t == "rank_target":
+            sel = [c for c in pool if battle.rank_of(c) in battle.rank_targets[c.side]]
         elif t == "marked_target":
             sel = [c for c in pool if c.marked > 0]
         elif t == "stunned_target":
@@ -289,6 +291,12 @@ def _filter(cands, data):
     if data.get("can_target_last_hero") is False and len([c for c in cands if c.is_hero]) <= 1:
         return []
     return out
+
+
+def rank_targeted(battle, m, sk) -> bool:
+    """True if m's brain aims sk at marked ranks (Prophet's falling debris, Sapper's detonation)."""
+    return any(d.get("type") == "rank_target" and d.get("data", {}).get("specific_combat_skill_id") == sk.id
+               for d in _brain(battle, m).get("target_selection_desires", []))
 
 
 def bonus_turns(battle, m, phase: str):

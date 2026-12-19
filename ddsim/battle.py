@@ -121,11 +121,12 @@ class Battle:
         self._skill_meta_cache = _GLOBAL_SKILL_META.setdefault(id(gd), {})
         self.current_skill = None
         self.last_skill_id = None       # last skill used by anyone (for 'last_skill' bonus turns)
+        self.rank_targets = {0: set(), 1: set()}   # ranks marked for delayed attacks (Prophet, Sapper)
         self.last_damaged = []          # combatants damaged by the most recent action
         self._dot_src = None
         self._stress_src = None
         self._setup_monsters(self.sides[1])
-        self._darkness = self._darkness_row()
+        self.set_torch(self.torch)
 
     # ================================================================ utils
     def log(self, msg: str):
@@ -146,7 +147,8 @@ class Battle:
         return float(self._darkness.get(key, 0.0) or 0.0) / 100.0
 
     def set_torch(self, v: float):
-        self.torch = max(0.0, min(100.0, v))
+        lo, hi = getattr(self, "torch_bounds", (0.0, 100.0))
+        self.torch = max(lo, min(hi, max(0.0, min(100.0, v))))
         self._darkness = self._darkness_row()
 
     def rank_of(self, c: Combatant) -> int:
@@ -206,7 +208,7 @@ class Battle:
         return c.resist.get(kind, 0.0) + c.sum_buffs("resistance", kind, ctx)
 
     def hit_chance(self, actor, target, skill) -> float:
-        if not skill.can_miss or target.is_corpse:
+        if not skill.can_miss or target.is_corpse or getattr(target, "cannot_be_missed", False):
             return 1.0
         ctx_a = Ctx(self, target, skill)
         ctx_t = Ctx(self, actor, skill)
@@ -298,6 +300,14 @@ class Battle:
         mc = m.mclass
         if mc is None:
             return
+        bm = mc.get("battle_modifier") or {}
+        if first(bm, "can_be_missed", True) is False:
+            m.cannot_be_missed = True
+        tm = mc.get("torchlight_modifier")
+        if tm:   # e.g. the Shambler fight is fought in total darkness
+            lo, hi = getattr(self, "torch_bounds", (0.0, 100.0))
+            self.torch_bounds = (max(lo, float(first(tm, "min", 0))), min(hi, float(first(tm, "max", 100))))
+            self.set_torch(self.torch)
         sh = mc.get("shared_health")
         if sh:
             pid = str(first(sh, "id"))
@@ -771,6 +781,12 @@ class Battle:
             targets = list(cands)
         elif skill.target.side == "self":
             targets = [actor]
+        elif not actor.is_hero and monster_ai.rank_targeted(self, actor, skill):
+            marked = [c for c in cands if self.rank_of(c) in self.rank_targets[c.side]]
+            if not marked:
+                self.log(f"{actor.name} uses {skill.id}: no marked ranks")
+                return
+            targets = marked[:1 + skill.extra_targets_count]
         else:
             if target is None or target not in cands:
                 target = self.rng.choice(cands)
@@ -848,7 +864,8 @@ class Battle:
             if tgt.is_hero and tgt.alive and hit:
                 for ally in self.allies(tgt, include_self=False):
                     self._comment(ally, "comment_ally_hit")
-            if tgt.riposte is not None and tgt.alive and tgt.side != actor.side and not tgt.stunned:
+            if tgt.riposte is not None and tgt.alive and tgt.side != actor.side and not tgt.stunned \
+                    and skill.can_be_riposted:
                 riposters.append((tgt, hit))
         if hero_crit and actor.alive:
             self._hero_crit_relief(actor)
@@ -1447,6 +1464,10 @@ class Battle:
         dur = self._duration(e)
         if "torch_increase" in e or "torch_decrease" in e:
             self._apply_global(e)
+        if "performer_rank_target" in e and r.alive and not getattr(r, "_removed", False):
+            self.rank_targets[r.side].add(self.rank_of(r))
+        if "clear_rank_target" in e:
+            self.rank_targets[1 - r.side].clear()
         if "stun" in e and r.alive:
             r.stunned = True
             self._unguard_all(r) if r.guarding is not None else None

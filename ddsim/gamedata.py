@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from .parser import first, parse_file
 
 DEFAULT_GAME_DIR = r"C:\Program Files (x86)\Steam\steamapps\common\DarkestDungeon"
-CACHE_VERSION = 3
+CACHE_VERSION = 4
 
 
 def game_dir() -> str:
@@ -79,6 +79,7 @@ class SkillDef:
     ignore_stealth: bool = False
     can_miss: bool = True
     is_crit_valid: bool = True
+    can_be_riposted: bool = True
     self_target_valid: bool = False
     valid_modes: tuple = ()
     human_effects: tuple = ()
@@ -138,6 +139,7 @@ def make_skill(attrs: dict, is_hero: bool, move_skill: bool = False) -> SkillDef
         ignore_stealth=bool(first(attrs, "ignore_stealth", False)),
         can_miss=bool(first(attrs, "can_miss", True)),
         is_crit_valid=bool(first(attrs, "is_crit_valid", True)),
+        can_be_riposted=bool(first(attrs, "can_be_riposted", True)),
         self_target_valid=bool(first(attrs, "self_target_valid", False)),
         valid_modes=_tuple(attrs, "valid_modes"),
         human_effects=_tuple(attrs, "human_effects"),
